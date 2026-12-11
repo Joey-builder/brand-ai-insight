@@ -264,7 +264,7 @@
         '<span style="margin-left:auto;color:#9aa5b8;font-size:11.5px">' + (a.ln || 0) + ' 字</span>' +
         '</div>' +
         '<div class="ans-q">' + S.esc(qs[a.i] ? qs[a.i].q : '（问题未匹配）') + '</div>' +
-        '<div class="ans-text">' + S.esc(a.tx) + '</div>' +
+        '<div class="ans-text">' + S.esc(a.tx).replace(/\n[•·]\n/g, '\n• ') + '</div>' +
         ((a.br && a.br.length) ? '<div class="taglist" style="margin-top:8px">' +
           a.br.map(function (b) { return '<span class="chip">' + S.esc(b) + '</span>'; }).join('') + '</div>' : '') +
         (srcs ? '<div class="ans-src">参考内容：' + srcs + '</div>' : '') +
