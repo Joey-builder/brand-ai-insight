@@ -711,6 +711,15 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .ag-vb ul { margin: 6px 0 0; padding-left: 18px; }
 .ag-vb li { font-size: 12px; line-height: 1.65; }
 
+/* 首次进入的接法说明 */
+.ag-first { display: block; margin-bottom: 12px; background: #f2f7ff; border-color: #d6e4ff; color: #2d5aa8; }
+.ag-first p { margin: 5px 0 8px; font-size: 12px; line-height: 1.75; }
+.ag-first code {
+  background: #e6efff; color: #24487f; padding: 1px 5px; border-radius: 4px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px;
+}
+.ag-first .ag-err-actions { margin-top: 0; }
+
 .ev-chip {
   display: inline-flex; align-items: center; height: 18px; padding: 0 6px; margin: 1px 2px 1px 0;
   background: #eef2ff; border: 1px solid #dbe4fb; color: #3560c0;

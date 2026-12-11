@@ -24,7 +24,10 @@
   /* ---------------- 配置 ---------------- */
   var CFG_KEY = 'ag.cfg.v1';
   function cfg() {
-    var d = { mode: 'auto', proxy: 'http://127.0.0.1:8787', model: 'deepseek-reasoner', key: '', stub: false };
+    /* 如果页面本身就是本地代理托管的（node server/index.js 会在 8787 同时托管前端），
+       默认就把代理指向当前源，本地开箱即用；线上静态页则留空，走站内快照。 */
+    var local = /^(127\.0\.0\.1|localhost|\[::1\])$/.test(location.hostname) ? location.origin : '';
+    var d = { mode: 'auto', proxy: local, model: 'deepseek-reasoner', key: '', stub: false };
     try {
       var s = JSON.parse(localStorage.getItem(CFG_KEY) || '{}');
       for (var k in s) if (s[k] !== undefined) d[k] = s[k];
@@ -471,6 +474,17 @@
   }
 
   /* ---------------- 渲染：骨架 ---------------- */
+  /* 首次进入：既没有直连 Key、也没有本地代理时，先把接法讲清楚，别让人点了才撞错误卡 */
+  function firstRunNotice() {
+    var c = cfg();
+    if (c.key || c.proxy || c.stub) return '';
+    return '<div class="notice ag-first"><b>这台浏览器还没有可用的模型</b>' +
+      '<p>点「开始分析」仍然会取数并生成证据链，但报告正文需要模型输出。两种接法：' +
+      '① 设置里填自己的 DeepSeek Key（直连，只存在本机 localStorage）；' +
+      '② 本机跑 <code>node server/index.js</code>，设置里把代理填成 <code>http://127.0.0.1:8787</code>（实时取数也走它）。</p>' +
+      '<div class="ag-err-actions"><button class="btn sm" id="agfirstset">去设置</button></div></div>';
+  }
+
   function render(root, params) {
     A.boot(S);
     ST.phase = 'idle';
@@ -482,6 +496,8 @@
       '<p>点选品牌监控项，或用一句话描述要查的品牌；自动取该项目全部数据 → DeepSeek 摘要与研判 → 带证据编号的结构化报告。</p></div>' +
       '<div class="head-actions"><button class="btn" id="agset">设置</button>' +
       '<button class="btn" id="agreset">重新分析</button></div></div>' +
+
+      firstRunNotice() +
 
       '<div class="card ag-input">' +
       '<div class="ag-row">' +
@@ -514,6 +530,7 @@
     $('agq').onkeydown = function (e) { if (e.key === 'Enter') $('aggo').click(); };
     $('agreset').onclick = function () { reset(); $('agq').value = ''; renderChips(null); };
     $('agset').onclick = openSettings;
+    var fs = $('agfirstset'); if (fs) fs.onclick = openSettings;
 
     renderChips(null);
     if (q0) run({ text: q0 });
