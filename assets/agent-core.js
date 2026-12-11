@@ -395,6 +395,44 @@
     return null;
   };
 
+  /* 平台切片：用户说了「只看豆包」时，能从问答格子里算出来的指标就在选中平台上重算。
+     趋势 / 平均排名 / 竞品没有分平台数据，仍按全平台口径，并在证据 scope 里写明。 */
+  function platSlice(N, sel) {
+    var qs = (N.questions || []).filter(function (q) { return (q.p || []).length; });
+    if (!qs.length || !sel.length) return null;
+    var cells = [], perPlat = {}, hitQ = 0, blankQ = 0;
+    qs.forEach(function (q) {
+      var vs = [];
+      (q.p || []).forEach(function (c) {
+        if (sel.indexOf(c.c) < 0) return;
+        var v = c.vis == null ? 0 : c.vis;
+        cells.push(c); vs.push(v);
+        (perPlat[c.c] = perPlat[c.c] || []).push(v);
+      });
+      if (!vs.length) return;
+      if (vs.some(function (v) { return v > 0; })) hitQ++; else blankQ++;
+    });
+    if (!cells.length) return null;
+    var num = function (k) {
+      var v = cells.map(function (c) { return c[k]; }).filter(function (x) { return typeof x === 'number'; });
+      return v.length ? mean(v) : null;
+    };
+    var avgs = Object.keys(perPlat).map(function (k) { return mean(perPlat[k]); }).filter(function (v) { return v != null; });
+    var cons = null;
+    if (avgs.length > 1) {
+      var m = mean(avgs);
+      var sd = Math.sqrt(avgs.reduce(function (a, v) { return a + (v - m) * (v - m); }, 0) / avgs.length);
+      cons = Math.max(0, Math.min(100, 100 - 2.2 * sd * 100));
+    }
+    var qnAll = (N.questions || []).length || qs.length;
+    return {
+      vis: mean(cells.map(function (c) { return c.vis == null ? 0 : c.vis; })),
+      top1: num('top1'), top3: num('top3'),
+      hit: qnAll ? hitQ / qnAll : null, blank: blankQ, qn: qnAll,
+      cons: cons, cells: cells.length, avgs: avgs
+    };
+  }
+
   AG.evidence = function (N, filters) {
     var env = AG.env || {};
     var t = N.task || {};
@@ -407,6 +445,13 @@
     var srcAI = N.mode === 'live' ? '原站 AI 洞察章节' : 'data/ai.js';
     var scope = (t.s || '') && (t.e || '') ? t.s + ' ~ ' + t.e : '';
 
+    /* 平台切片：选中部分平台时，可见度类指标在这些平台上重算（有分平台数据的才切） */
+    var platsAll = t.platforms || [];
+    var platSel = ((filters && filters.platforms) || []).filter(function (p) { return platsAll.indexOf(p) >= 0; });
+    var isSub = platSel.length > 0 && platSel.length < platsAll.length;
+    var sub = isSub ? platSlice(N, platSel) : null;
+    var scopePlat = isSub ? (scope ? scope + '｜平台：' + platSel.join('、') : '平台：' + platSel.join('、')) : scope;
+
     /* --- 概况 --- */
     b.add({ label: '项目名称', value: t.name || '—', src: srcCore, scope: scope, kind: 'meta' });
     b.add({ label: '品牌 / 品类', value: (t.brand || '—') + ' / ' + (t.cat || '—'), src: srcCore, scope: scope, kind: 'meta' });
@@ -416,34 +461,54 @@
     if (N.detail && N.detail.website) b.add({ label: '官网', value: N.detail.website, src: srcDet, scope: scope, kind: 'meta' });
     if (N.detail && (N.detail.products || []).length) b.add({ label: '主推产品', value: N.detail.products.join('、'), src: srcDet, scope: scope, kind: 'meta' });
 
-    /* --- 核心指标（取 core 的聚合值，和全站口径一致） --- */
-    var vis = t.vis, rank = t.rank, top1 = t.top1, top3 = t.top3, hit = t.hit, qn = t.qn, blank = t.blank;
+    /* --- 核心指标（默认取 core 的聚合值，和全站口径一致；选中平台时按格子重算） --- */
+    var vis = t.vis, rank = t.rank, top1 = t.top1, top3 = t.top3, hit = t.hit, qn = t.qn, blank = t.blank, cons = t.cons;
+    if (sub) {
+      if (sub.vis != null) vis = sub.vis;
+      if (sub.top1 != null) top1 = sub.top1;
+      if (sub.top3 != null) top3 = sub.top3;
+      if (sub.hit != null) hit = sub.hit;
+      if (sub.blank != null) blank = sub.blank;
+      /* 只选 1 个平台时「跨平台一致性」没有意义，不能沿用全平台的 76 分 */
+      cons = platSel.length > 1 ? sub.cons : null;
+      b.add({
+        label: '分析口径', value: '平台切片：' + platSel.join('、') + '（' + sub.cells + ' 个问答格子）',
+        src: '用户筛选条件 + ' + srcDet, scope: scopePlat, kind: 'meta',
+        note: '可见度 / 提及率 / 命中率 / 一致性按选中平台重算；趋势、平均排名、竞品得分没有分平台数据，仍为全平台口径'
+      });
+      /* 切片口径下也保留全平台值：模型做对比时要引用得到，不能算编数 */
+      if (t.vis != null) b.add({
+        label: '全平台可见度（对照）', value: pct(t.vis), num: t.vis, unit: '%',
+        src: srcCore, scope: scope, note: '未切片口径，用于和选中平台对比'
+      });
+    }
     if (vis != null) {
       b.add({
         label: 'AI 可见度', value: pct(vis), num: vis, unit: '%',
-        src: srcCore, scope: scope, kind: 'metric',
-        note: '品牌在全部提问与平台组合中被 AI 提及的比例'
+        src: isSub ? srcDet + '（按选中平台重算）' : srcCore, scope: scopePlat, kind: 'metric',
+        note: isSub ? '在「' + platSel.join('、') + '」上，' + sub.qn + ' 个提问被 AI 提及的平均比例' : '品牌在全部提问与平台组合中被 AI 提及的比例'
       });
     }
-    if (top1 != null) b.add({ label: '首位提及率', value: pct(top1), num: top1, unit: '%', src: srcCore, scope: scope });
-    if (top3 != null) b.add({ label: 'Top3 提及率', value: pct(top3), num: top3, unit: '%', src: srcCore, scope: scope });
+    if (top1 != null) b.add({ label: '首位提及率', value: pct(top1), num: top1, unit: '%', src: isSub ? srcDet + '（按选中平台重算）' : srcCore, scope: scopePlat });
+    if (top3 != null) b.add({ label: 'Top3 提及率', value: pct(top3), num: top3, unit: '%', src: isSub ? srcDet + '（按选中平台重算）' : srcCore, scope: scopePlat });
     /* rank=0 是原站「未进榜」的表示，不能说成「第 0 位」 */
     if (rank != null && rank > 0) b.add({ label: '平均排名', value: '第 ' + rankTxt(rank) + ' 位', num: rank, unit: 'rank', src: srcCore, scope: scope });
     else if (rank === 0) b.add({ label: '平均排名', value: '未进榜（区间内没有被提及的排名）', src: srcCore, scope: scope, kind: 'meta' });
-    if (hit != null) b.add({ label: '问题命中率', value: pct(hit, 1), num: hit, unit: '%', src: srcCore, scope: scope });
+    if (hit != null) b.add({ label: '问题命中率', value: pct(hit, 1), num: hit, unit: '%', src: isSub ? srcDet + '（按选中平台重算）' : srcCore, scope: scopePlat });
     if (qn != null) b.add({ label: '监控问题数', value: qn + ' 个', num: qn, unit: 'num', src: srcCore, scope: scope });
-    if (blank != null) b.add({ label: '全平台零可见问题', value: blank + ' 个', num: blank, unit: 'num', src: srcCore, scope: scope });
+    if (blank != null) b.add({ label: isSub ? '零可见问题（选中平台）' : '全平台零可见问题', value: blank + ' 个', num: blank, unit: 'num', src: isSub ? srcDet + '（按选中平台重算）' : srcCore, scope: scopePlat });
     /* 规则引擎会报「零可见占比」，这里同步落一条，保证报告里的百分数可回溯 */
     if (blank != null && qn) {
       b.add({
         label: '零可见问题占比', value: pct(blank / qn, 1) + '（' + blank + ' / ' + qn + '）', num: blank / qn, unit: '%',
-        src: '由「全平台零可见问题」÷「监控问题数」得出', scope: scope
+        src: '由「' + (isSub ? '零可见问题（选中平台）' : '全平台零可见问题') + '」÷「监控问题数」得出', scope: scopePlat
       });
     }
-    if (t.health != null) b.add({ label: '健康分', value: fix(t.health, 0) + '/100', num: t.health, unit: 'num', src: srcCore, scope: scope });
+    if (t.health != null) b.add({ label: '健康分（全平台）', value: fix(t.health, 0) + '/100', num: t.health, unit: 'num', src: srcCore, scope: scope });
     /* 命中率为 0 时各平台都是 0，一致性算出来是 100 分，容易被误读成「表现稳定」 */
-    if (t.cons != null && hit !== 0) b.add({ label: '跨平台一致性', value: fix(t.cons, 0) + '/100', num: t.cons, unit: 'num', src: srcCore, scope: scope });
-    else if (t.cons != null) b.add({ label: '跨平台一致性', value: '不适用（区间内没有任何可见度样本）', src: srcCore, scope: scope, kind: 'meta' });
+    if (cons != null && hit !== 0) b.add({ label: '跨平台一致性', value: fix(cons, 0) + '/100', num: cons, unit: 'num', src: isSub ? srcDet + '（按选中平台重算）' : srcCore, scope: scopePlat });
+    else if (isSub && platSel.length === 1) b.add({ label: '跨平台一致性', value: '不适用（只选了 1 个平台，无可比对象）', src: srcDet, scope: scopePlat, kind: 'meta' });
+    else if (cons != null) b.add({ label: '跨平台一致性', value: '不适用（区间内没有任何可见度样本）', src: srcCore, scope: scope, kind: 'meta' });
 
     /* --- 品类基准（同品类有数据的项目） --- */
     var tasks = (AG.env && AG.env.tasks) || [];
@@ -453,6 +518,15 @@
       b.add({
         label: '同品类可比项目',
         value: '站内 288 个项目中该品类无可比样本，不做品类均值比较',
+        src: 'data/core.js（站内快照 288 个项目聚合）', scope: scope, kind: 'meta'
+      });
+    }
+    /* 品类均值是全平台口径（站内其它项目没有分平台数据），切片模式下拿它跟单平台值比是错的，
+       所以只保留数值供参考，不做「高/低于均值」的判定，规则引擎也不会因此报异常 */
+    if (isSub && peerAvg != null) {
+      peerAvg = null;
+      b.add({
+        label: '同品类均值（全平台口径，未切片）', value: '本次为平台切片，品类均值按全平台统计，不做直接对比',
         src: 'data/core.js（站内快照 288 个项目聚合）', scope: scope, kind: 'meta'
       });
     }
@@ -472,7 +546,7 @@
     }
 
     /* --- 平台分解 --- */
-    var ps = (N.platStats || []).filter(function (x) { return x.avg != null; });
+    var ps = (N.platStats || []).filter(function (x) { return x.avg != null && (!isSub || platSel.indexOf(x.p) >= 0); });
     ps.forEach(function (p) {
       b.add({ label: '平台可见度 · ' + p.p, value: pct(p.avg) + '（' + (p.n || 0) + ' 条）', num: p.avg, unit: '%', src: srcDet, scope: scope });
     });
@@ -585,7 +659,11 @@
 
     /* --- 问答 --- */
     if (N.qa && N.qa.cells != null) {
-      b.add({ label: '问答格子（问题×平台）', value: N.qa.cells + ' 个', num: N.qa.cells, unit: 'num', src: srcQA, scope: scope });
+      /* 快照里 cells 是「[问题序号, 平台, 可见度, top1, top3]」的行数组，实时链路给的是条数 */
+      var cellN = isSub && sub ? sub.cells : (Array.isArray(N.qa.cells) ? N.qa.cells.length : N.qa.cells);
+      b.add({ label: isSub ? '问答格子（问题×选中平台）' : '问答格子（问题×平台）', value: cellN + ' 个', num: cellN, unit: 'num', src: srcQA, scope: scopePlat });
+    } else if (isSub && sub) {
+      b.add({ label: '问答格子（问题×选中平台）', value: sub.cells + ' 个', num: sub.cells, unit: 'num', src: srcDet, scope: scopePlat });
     }
     if (N.qa && (N.qa.ans || []).length) {
       b.add({ label: '已留存回答原文', value: N.qa.ans.length + ' 条', num: N.qa.ans.length, unit: 'num', src: srcQA, scope: scope });
@@ -600,11 +678,12 @@
     var qs = (N.questions || []).filter(function (q) { return (q.p || []).length; });
     if (qs.length) {
       var scored = qs.map(function (q) {
-        var arr = q.p.map(function (x) { return x.vis == null ? 0 : x.vis; });
+        var arr = q.p.filter(function (x) { return !isSub || platSel.indexOf(x.c) >= 0; })
+          .map(function (x) { return x.vis == null ? 0 : x.vis; });
         return { q: q.q, dim: q.dim, v: arr.length ? arr.reduce(function (a, c) { return a + c; }, 0) / arr.length : 0 };
       }).sort(function (a, c) { return a.v - c.v; });
-      b.add({ label: '最弱问题', value: scored[0].q.slice(0, 36) + '（可见度 ' + pct(scored[0].v, 1) + '）', num: scored[0].v, unit: '%', src: srcDet, scope: scope });
-      b.add({ label: '最强问题', value: scored[scored.length - 1].q.slice(0, 36) + '（可见度 ' + pct(scored[scored.length - 1].v, 1) + '）', num: scored[scored.length - 1].v, unit: '%', src: srcDet, scope: scope });
+      b.add({ label: '最弱问题', value: scored[0].q.slice(0, 36) + '（可见度 ' + pct(scored[0].v, 1) + '）', num: scored[0].v, unit: '%', src: srcDet, scope: scopePlat });
+      b.add({ label: '最强问题', value: scored[scored.length - 1].q.slice(0, 36) + '（可见度 ' + pct(scored[scored.length - 1].v, 1) + '）', num: scored[scored.length - 1].v, unit: '%', src: srcDet, scope: scopePlat });
     }
 
     var byLabel = {};
@@ -627,7 +706,11 @@
         platforms: t.platforms || [], filters: filters || {},
         generatedAt: new Date().toISOString()
       },
-      derived: { vis: vis, rank: rank, top1: top1, top3: top3, hit: hit, qn: qn, blank: blank, slope: slope, vol: vol, peerAvg: peerAvg, psVals: psVals, comp: comp }
+      derived: {
+        vis: vis, rank: rank, top1: top1, top3: top3, hit: hit, qn: qn, blank: blank,
+        slope: slope, vol: vol, peerAvg: peerAvg, psVals: psVals, comp: comp,
+        platSel: platSel, platCells: sub ? sub.cells : null
+      }
     };
   };
 
@@ -637,8 +720,9 @@
     var vis = d.vis, peer = d.peerAvg;
     var id = function (re) { return E.idOf ? E.idOf(re) : ''; };
     var ID_VIS = id(/^AI 可见度$/), ID_PEER = id(/同品类均值/), ID_TREND = id(/可见度趋势$/),
-      ID_VOL = id(/波动率/), ID_GAP = id(/平台极差/), ID_BLANK = id(/全平台零可见/),
+      ID_VOL = id(/波动率/), ID_GAP = id(/平台极差/), ID_BLANK = id(/零可见问题(（选中平台）)?$/),
       ID_SELF = id(/本品竞品得分/), ID_C1 = id(/竞品 1/), ID_C2 = id(/竞品 2/);
+    var PLAT = (E.derived.platSel || []).join('、');
 
     if (vis != null && peer != null) {
       var diff = (peer - vis) * 100;
@@ -667,7 +751,7 @@
     if (d.blank != null && d.qn) {
       var rate = d.blank / d.qn;
       if (rate >= 0.4) out.push({ level: rate >= 0.7 ? 'high' : 'mid', key: 'blank',
-        text: '全平台零可见问题 ' + d.blank + ' / ' + d.qn + ' 个（' + pct(rate, 1) + '），存在系统性失声',
+        text: (PLAT ? '选中平台（' + PLAT + '）零可见问题 ' : '全平台零可见问题 ') + d.blank + ' / ' + d.qn + ' 个（' + pct(rate, 1) + '），存在系统性失声',
         ev: [ID_BLANK].filter(Boolean) });
     }
     if (d.comp && d.comp.length) {

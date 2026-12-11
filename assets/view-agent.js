@@ -249,8 +249,10 @@
     }).join('\n');
   }
   function questionLines(E, n) {
+    var sel = (E.derived && E.derived.platSel) || [];
     var qs = (E.N.questions || []).map(function (q) {
-      var arr = (q.p || []).map(function (x) { return x.vis == null ? 0 : x.vis; });
+      var arr = (q.p || []).filter(function (x) { return !sel.length || sel.indexOf(x.c) >= 0; })
+        .map(function (x) { return x.vis == null ? 0 : x.vis; });
       var avg = arr.length ? arr.reduce(function (a, b) { return a + b; }, 0) / arr.length : 0;
       return { q: q.q, dim: q.dim || '', avg: avg, n: arr.length };
     }).sort(function (a, b) { return a.avg - b.avg; });
@@ -259,10 +261,20 @@
     return { low: low.slice(0, n || 8), high: high.slice(0, 4), total: qs.length };
   }
 
+  /* 平台切片时给模型的额外口径约束：哪些数是被切过的，哪些仍是全平台 */
+  function platRule(E) {
+    var sel = (E && E.derived && E.derived.platSel) || [];
+    if (!sel.length) return '';
+    return '\n7) 本次是平台切片：只统计「' + sel.join('、') + '」。可见度、首位/Top3 提及率、命中率、零可见问题、跨平台一致性都按该平台重算，' +
+      '可以当作该平台的表现直接引用；但趋势斜率、平均排名、竞品得分、健康分、引用与信源结构仍是全平台口径，' +
+      '写到这些数字时必须带「全平台」字样，不能让人误读成单平台值。';
+  }
+
   function stage1Messages(E) {
     var ql = questionLines(E);
     var sys = '你是品牌 AI 可见度分析助手。你的任务是把结构化事实压缩成「分析用摘要」，只做归纳，不新增事实、不改动数字。' +
-      '所有数字必须来自给定事实，并在引用处标注证据编号（如 E07）。输出必须是严格 JSON，不要输出任何解释文字。';
+      '所有数字必须来自给定事实，并在引用处标注证据编号（如 E07）。输出必须是严格 JSON，不要输出任何解释文字。' +
+      platRule(E);
     var user = [
       '## 项目元信息', metaLines(E),
       '\n## 事实清单（编号｜指标｜数值｜来源｜口径）', factLines(E),
@@ -288,7 +300,8 @@
       '3) 规则引擎已判定的异常（ruleFindings）必须全部出现在 risks 中，可以补充解释但不能遗漏、不能改写其数值。\n' +
       '4) 结论要落到「可见度/排名/平台差异/问题结构/信源结构/竞品」这些可核查的维度上，避免空话。\n' +
       '5) 只输出 JSON，不要写任何解释、不要加代码块标记。\n' +
-      '6) 简洁优先：每条说明控制在一句话内，避免把证据原样复述成长段。';
+      '6) 简洁优先：每条说明控制在一句话内，避免把证据原样复述成长段。' +
+      platRule(E);
     var user = [
       '## 证据清单', factLines(E),
       '\n## 摘要（上一步）', JSON.stringify(digest || {}, null, 1),
@@ -400,7 +413,7 @@
     /* 3. 证据 + 规则 */
     chain = chain.then(function (N) {
       ST.N = N;
-      var E = A.evidence(N, { days: FILTERS.days, range: FILTERS.range });
+      var E = A.evidence(N, { days: FILTERS.days, range: FILTERS.range, platforms: FILTERS.platforms || [] });
       if (FILTERS.platforms && FILTERS.platforms.length && N.platStats && N.platStats.length) {
         E.N.platStats = N.platStats.filter(function (p) { return FILTERS.platforms.indexOf(p.p) >= 0; });
       }
@@ -597,7 +610,7 @@
     var items = [];
     items.push({ k: 'brand', t: '品牌：' + (p.brand || '—') + (p.brandId ? '（项目 ' + p.brandId + '）' : '') });
     items.push({ k: 'time', t: '时间：' + p.filters.label });
-    if ((p.filters.platforms || []).length) items.push({ k: 'plat', t: '平台：' + p.filters.platforms.join('、') });
+    if ((p.filters.platforms || []).length) items.push({ k: 'plat', t: '平台：' + p.filters.platforms.join('、') + '（指标按此重算）' });
     if ((p.filters.dims || []).length) items.push({ k: 'dim', t: '关注：' + p.filters.dims.join('、') });
     box.innerHTML = '<span class="ag-cap">已识别</span>' + items.map(function (x) {
       return '<span class="ag-chip" data-k="' + x.k + '">' + esc(x.t) + '</span>';
@@ -727,7 +740,8 @@
     /* 顶部信息条 */
     html += '<div class="card ag-meta">' +
       '<div class="ag-meta-main"><b>' + esc(m.brand) + '</b><span>' + esc(m.name) + '</span>' +
-      '<span class="tag grey">' + esc(m.cat) + '</span>' + srcBadge + '</div>' +
+      '<span class="tag grey">' + esc(m.cat) + '</span>' + srcBadge +
+      ((d.platSel && d.platSel.length) ? '<span class="tag grey">只看 ' + esc(d.platSel.join('、')) + '</span>' : '') + '</div>' +
       '<div class="ag-meta-sub">监测窗口 ' + esc(m.window || '—') + ' ｜ 输出时间长度 ' + esc(winLabel) +
       (E.win ? '（' + E.win.f + ' ~ ' + E.win.t + '）' : '') +
       ' ｜ 模型 <span id="agmodelname">' + esc(cfg().stub ? '本地桩' : (cfg().model || ST.hmodel || '—')) + '</span> ｜ 生成于 ' + md() + '</div>' +
@@ -752,15 +766,18 @@
       '<p class="ag-p">' + fmtText(r.overview) + '</p>' +
       '<div class="ag-facts">' +
       kv('项目', m.name) + kv('品类', m.cat) + kv('监测窗口', m.window || '—') +
-      kv('平台', (m.platforms || []).join('、') || '—') + kv('数据来源', m.sourceTag) +
+      kv('平台', (d.platSel && d.platSel.length)
+        ? d.platSel.join('、') + '（切片）｜全平台 ' + (m.platforms || []).length + ' 个'
+        : ((m.platforms || []).join('、') || '—')) + kv('数据来源', m.sourceTag) +
       '</div>');
 
     /* 02 指标 */
+    var platTip = (d.platSel && d.platSel.length) ? '（' + d.platSel.join('、') + '）' : '';
     var kpis = [
-      ['AI 可见度', visF.value || '—', ''],
-      ['平均排名', rankF.value || '—', ''],
+      ['AI 可见度' + platTip, visF.value || '—', ''],
+      ['平均排名' + (platTip ? '（全平台）' : ''), rankF.value || '—', ''],
       ['品类均值', peerF.value || '无可比样本', ''],
-      ['趋势', slopeTxt, '']
+      ['趋势' + (platTip ? '（全平台）' : ''), slopeTxt, '']
     ];
     html += sec('02', '关键指标', 'Key Metrics',
       '<div class="ag-kpis">' + kpis.map(function (k) {
