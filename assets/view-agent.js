@@ -221,8 +221,9 @@
   }
   function proxyFailMsg(base) {
     if (mixedWith(base)) {
-      return '当前页面是 HTTPS（' + location.origin + '），浏览器禁止它请求 ' + base + '（混合内容拦截），' +
-        '代理本身其实是好的。请改用 http://127.0.0.1:8787 打开页面再分析，或把代理放到同源 HTTPS 后面。';
+      return '当前页面是 ' + location.origin + '（公网 HTTPS），浏览器不让它直接访问本机地址 ' + base +
+        '（混合内容 / 本地网络访问限制），代理本身是好的。请用 ' + base + ' 打开页面再分析；' +
+        '或在浏览器地址栏左侧的站点设置里允许该站「本地网络访问」后重试。';
     }
     return '连不上代理 ' + base + '，确认已运行 node server/index.js，且端口一致。';
   }
@@ -542,7 +543,7 @@
       '<p>点「开始分析」仍然会取数并生成证据链，但报告正文需要模型输出。两种接法：' +
       '① 设置里填 API Key + API 地址（直连任意公网 OpenAI 兼容网关，只存在本机 localStorage，不开代理也能出报告）；' +
       '② 本机跑 <code>node server/index.js</code>，设置里把代理填成 <code>http://127.0.0.1:8787</code>（顺带拿到实时取数，Key 留在服务端）。域名解析到内网 IP 的网关（10. / 172. / 192.168. 开头）浏览器会禁止公网页面直连，只能走 ②。' +
-      (location.protocol === 'https:' ? '注意：当前是 HTTPS 页面，浏览器不允许它请求 http://127.0.0.1（混合内容），走 ② 请直接打开 <code>http://127.0.0.1:8787/#/agent</code>。' : '') + '</p>' +
+      (location.protocol === 'https:' ? '注意：当前是公网 HTTPS 页面，浏览器不允许它访问本机地址，走 ② 请直接打开 <code>http://127.0.0.1:8787/#/agent</code>。' : '') + '</p>' +
       '<div class="ag-err-actions"><button class="btn sm" id="agfirstset">去设置</button></div></div>';
   }
 
@@ -661,7 +662,7 @@
     var box = $('agout');
     var mixed = e && e.kind === 'mixed';
     box.innerHTML = '<div class="card ag-err"><div class="card-head"><div><h3>' +
-      (mixed ? '页面是 HTTPS，连不上本机 HTTP 代理' : '实时取数失败') + '</h3>' +
+      (mixed ? '公网页面不能直连本机代理' : '实时取数失败') + '</h3>' +
       '<p>' + esc(e.message) + '</p></div></div>' +
       '<div class="ag-err-actions">' +
       (mixed ? '<button class="btn primary" id="aglocal">打开本地页面</button>' : '') +
@@ -711,7 +712,7 @@
       json: { t: '返回格式异常', d: '模型没有按 JSON 输出。原文已保留，可展开查看后重试。', act: '重试' },
       truncated: { t: '输出被截断', d: '模型的思考过程也计入 max_tokens，这次没写完。重试一次通常能过；仍失败可在设置里换 deepseek-chat 这类非推理模型。', act: '重试' },
       proxy: { t: '连不上代理', d: ST.err, act: '去设置' },
-      mixed: { t: '页面是 HTTPS，连不上本机 HTTP 代理', d: ST.err, act: '打开本地页面' },
+      mixed: { t: '公网页面不能直连本机代理', d: ST.err, act: '打开本地页面' },
       net: { t: '连不上模型接口', d: ST.err, act: '去设置' },
       collect: { t: '取数失败', d: ST.err, act: '重试' },
       nodata: { t: '该项目没有可用数据', d: ST.err, act: '重新输入' },
@@ -989,8 +990,7 @@
           (j.base ? '（' + esc(j.base) + '）' : '') + '，Key ' + (j.hasKey ? '已配置' : '未配置') +
           '，及木登录 ' + (j.login ? '正常' : '需检查');
       }).catch(function () {
-        $('agtestout').textContent = mixedWith(base)
-          ? '当前页面是 HTTPS，浏览器禁止请求 ' + base + '（混合内容拦截）；代理本身可能正常，请用 http://127.0.0.1:8787 打开页面。'
+        $('agtestout').textContent = mixedWith(base) ? proxyFailMsg(base)
           : '连不上代理：确认已运行 node server/index.js，且端口一致。';
       });
     };
