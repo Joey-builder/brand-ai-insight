@@ -26,6 +26,8 @@
   /* ---------------- 入口 ---------------- */
   function render(root, params) {
     var tid = params.get('task') ? +params.get('task') : 0;
+    /* ?len=N 直达：把时长换算成区间，非法值回落「不限」 */
+    state.date = S.dateFromParams(params);
     root.innerHTML = '<div class="page-head fade"><div><h1>AI 问答表现</h1>' +
       '<p>正在加载问答明细…</p></div></div>' +
       '<div class="loading"><div class="spin"></div>读取问答数据</div>';
@@ -101,8 +103,8 @@
     meta1.style.cssText = 'font-size:11.5px;color:#8a94a6;margin:-6px 0 12px';
     meta1.innerHTML = '当前范围：<b>' + scope + '</b> 个项目 · ' +
       (state.plats.length ? '<b>' + state.plats.join(' / ') + '</b>' : '全部平台') + ' · ' +
-      S.dateLabel(state.date) +
-      (S.dateActive(state.date) ? '（按项目监测窗口是否有交集筛选）' : '') +
+      S.rangeMeta(state.date) +
+      (S.dateActive(state.date) ? '（所选时长与项目监测窗口有无交集）' : '') +
       '　数据基准日 ' + S.dataDate();
     root.insertBefore(meta1, document.getElementById('qaBody'));
 
@@ -112,7 +114,7 @@
         return;
       }
       if (k === 'plat') state.plats = v || [];
-      if (k === 'date') state.date = v || { p: 'all', f: '', t: '' };
+      if (k === 'date') state.date = S.normalizeDate(v);
       state.q = -1; state.showAll = false;
       paint(root);
     });
@@ -318,7 +320,7 @@
     if (S.dateActive(state.date) && !S.inRange(t, state.date.f, state.date.t)) {
       box.innerHTML = '<div class="card">' + S.empty('该项目在所选时间范围内没有监测数据',
         '「' + S.esc(t.brand) + '」的监测窗口为 ' + S.rangeText(t.s, t.e) +
-        '，与当前所选区间（' + S.dateLabel(state.date) + '）没有交集。') +
+        '，与当前所选时间（' + S.rangeMeta(state.date) + '）没有交集。') +
         '<div style="margin-top:10px"><button class="btn sm" id="clrDate">改回全部时间</button></div></div>';
       var cd = document.getElementById('clrDate');
       if (cd) cd.onclick = function () {
@@ -442,7 +444,7 @@
     var qTitle = state.q >= 0 && qs[state.q] ? qs[state.q].q : '全部问题';
     var winNote = S.dateActive(state.date)
       ? '<div class="notice blue" style="margin-bottom:12px"><div><b>时间范围</b>：该项目监测窗口 ' +
-        S.rangeText(t.s, t.e) + ' 与所选区间（' + S.dateLabel(state.date) + '）有交集，' +
+        S.rangeText(t.s, t.e) + ' 与所选时间（' + S.rangeMeta(state.date) + '）有交集，' +
         '问题级指标仍按原站完整窗口口径计算（原站不提供按日切片的问题级数据）。</div></div>'
       : '';
 

@@ -13,6 +13,8 @@
     st.plat = params.get('plat') || '';
     st.sort = params.get('sort') || 'created';
     st.page = +(params.get('page') || 1);
+    /* ?len=N 直达：把时长换算成区间，非法值回落「不限」 */
+    st.date = S.dateFromParams(params);
 
     var plats = S.allPlatforms().filter(function (p) {
       return S.tasks.some(function (t) { return (t.platforms || []).indexOf(p) >= 0; });
@@ -57,7 +59,7 @@
       S.kpi({ label: '意图命中率', value: (S.meta.avgHit * 100).toFixed(0), unit: '%', color: '#0f9d58', sub: S.meta.questions + ' 条意图总量', sub2: '问题 × 平台均值' });
 
     f.bind(root, function (k, v) {
-      if (k === 'date') st.date = v || { p: 'all', f: '', t: '' };
+      if (k === 'date') st.date = S.normalizeDate(v);
       else st[k] = v;
       st.page = 1;
       paintList();
@@ -139,7 +141,7 @@
     var fc = document.getElementById('fcount');
     if (fc) {
       fc.innerHTML = '筛出 <b>' + total + '</b> / ' + S.tasks.length + ' 个项目' +
-        (S.dateActive(st.date) ? ' · ' + S.dateLabel(st.date) : '');
+        (S.dateActive(st.date) ? ' · ' + S.rangeMeta(st.date) : '');
     }
   }
 

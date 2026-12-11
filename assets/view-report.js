@@ -11,6 +11,24 @@
   ];
 
   var build = { id: null, secs: ['01', '02', '03', '04', '05'], step: 1 };
+  /* 报告输出页的时间长度状态：null = 不限（整段监测窗口） */
+  var RPT = { win: null, bad: '', clamped: false };
+
+  /* 把时间长度换算成趋势口径：返回 {win, trend, days, note} */
+  function winTrend(t, d, win) {
+    if (!win || !win.f) return { win: null, trend: null, days: null, note: '' };
+    var pts = S.sliceTrend((d.trends || {}).vis, win);
+    var slope = S.slopeOf(pts);
+    var vol = S.pstdev(pts);
+    var valid = pts.filter(function (p) { return p.v != null; }).length;
+    return {
+      win: win, days: win.d || S.daysBetween(win.f, win.t), slope: slope, vol: vol, valid: valid,
+      pts: pts,
+      note: valid < 4
+        ? '所选时间长度内只有 ' + valid + ' 天采到样本，不足 4 天无法判定趋势'
+        : ''
+    };
+  }
 
   /* ===================== 生成器 ===================== */
   function renderBuild(root, params) {
@@ -194,6 +212,15 @@
     var t = S.task(tid);
     if (!t) { root.innerHTML = S.empty('未找到报告'); return; }
 
+    /* 时间长度：?len=30 直达；非法值忽略并回落「不限」 */
+    var qlen = S.parseDays(params.get('len') || '');
+    var win = qlen.ok ? S.rangeByDays(qlen.n) : null;
+    RPT.win = win;
+    RPT.clamped = !!(win && win.clamped);
+    RPT.bad = (params.get('len') && !qlen.ok) ? qlen.msg : '';
+
+    var f = S.filters([{ k: 'win', t: 'date', value: RPT.win }], { id: 'repWin', bare: true });
+
     root.innerHTML =
       '<div class="page-head fade"><div><h1>洞察报告输出</h1>' +
       '<p>「' + S.esc(t.brand) + '」品牌 AI 洞察报告 · 共 ' + secs.length + ' 章</p></div>' +
@@ -201,40 +228,77 @@
       '<button class="btn" id="toBuild">重新生成</button>' +
       '<button class="btn" id="expMd">下载 Markdown</button>' +
       '<button class="btn primary" id="expPdf">打印 / PDF</button></div></div>' +
+      '<div class="filterbar" id="repBar"><span class="fbar-cap">输出时间长度</span>' + f.html +
+      '<span class="fb-meta" id="repMeta"></span></div>' +
       '<div id="rbody"><div class="loading"><div class="spin"></div>装配报告…</div></div>';
 
     document.getElementById('toBuild').onclick = function () { App.go('#/build?task=' + tid); };
     document.getElementById('expPdf').onclick = function () { window.print(); };
+    f.bind(document.getElementById('repBar'), function (k, v) {
+      RPT.win = S.normalizeDate(v).p === 'all' ? null : S.normalizeDate(v);
+      RPT.bad = ''; RPT.clamped = false;
+      paintBody(t, secs);
+    });
 
     Promise.all([S.loadDetail(), S.loadAI().catch(function () { return null; })]).then(function () {
       var d = S.detail(tid);
-      var box = document.getElementById('rbody');
-      if (!d) { box.innerHTML = S.empty('该品牌暂无数据', '无法生成报告。'); return; }
-      var html = buildReport(t, d, secs);
-      box.innerHTML = '<div class="doc">' +
-        '<div class="doc-nav" id="dnav">' + SECS.filter(function (s) { return secs.indexOf(s[0]) >= 0; })
-          .map(function (s, i) { return '<div class="dtab' + (i === 0 ? ' on' : '') + '" data-a="sec-' + s[0] + '">' + s[1] + '</div>'; })
-          .join('') + '</div>' + html + '</div>';
-
-      box.querySelectorAll('.dtab').forEach(function (el) {
-        el.onclick = function () {
-          box.querySelectorAll('.dtab').forEach(function (x) { x.classList.remove('on'); });
-          el.classList.add('on');
-          var target = document.getElementById(el.dataset.a);
-          if (target) window.scrollTo({ top: target.getBoundingClientRect().top + window.scrollY - 60, behavior: 'smooth' });
-        };
-      });
-      document.getElementById('expMd').onclick = function () {
-        dl(mdReport(t, d, secs), t.brand + '-AI洞察报告.md', 'text/markdown');
-      };
-      paintReportCharts(t, d);
+      if (!d) { document.getElementById('rbody').innerHTML = S.empty('该品牌暂无数据', '无法生成报告。'); return; }
+      paintBody(t, secs);
     }).catch(function (e) {
       if (window.console && console.error) console.error('report build failed:', e && (e.stack || e.message || e));
       document.getElementById('rbody').innerHTML = S.empty('报告装配失败', '请刷新重试；若持续出现，请查看浏览器控制台。');
     });
   }
 
-  function buildReport(t, d, secs) {
+  /* 按当前时间长度装配报告正文（切换时长时只重绘这里，不重新导航） */
+  function paintBody(t, secs) {
+    var d = S.detail(t.id);
+    var box = document.getElementById('rbody');
+    if (!d || !box) return;
+    var win = RPT.win ? S.clipWin(RPT.win, t) : null;
+    var noOverlap = !!(RPT.win && !win);
+    var meta = document.getElementById('repMeta');
+    if (meta) {
+      var warn = '';
+      if (RPT.bad) warn = '<span class="fb-warn">时间长度无效：' + S.esc(RPT.bad) + '，已回落为不限</span> · ';
+      else if (RPT.clamped && win) warn = '<span class="fb-warn">数据仅覆盖 ' + win.d + ' 天，已按实际区间计算</span> · ';
+      /* 条形区只放一行短标签，完整口径放 title，避免长句把筛选条挤成两行 */
+      var short = noOverlap
+        ? '所选『' + S.dateLabel(RPT.win) + '』与监测窗口无交集，按整段输出'
+        : (win
+          ? (win.clipped
+            ? (RPT.win.d ? '所选 ' + RPT.win.d + ' 天 → ' : '') + '实际 ' + win.f + ' ~ ' + win.t +
+              '（' + win.d + ' 天，受监测窗口限制）'
+            : S.rangeMeta(win) + '（' + win.f + ' ~ ' + win.t + '）') + ' · 趋势按此重算'
+          : '不限（整段监测窗口）· 趋势按完整窗口计算');
+      meta.innerHTML = warn + short;
+      meta.title = noOverlap
+        ? '所选『' + S.dateLabel(RPT.win) + '』与该项目监测窗口（' + S.rangeText(t.s, t.e) + '）没有交集，已按整段窗口输出'
+        : (win
+          ? S.rangeMeta(win) + '（' + win.f + ' ~ ' + win.t + '）· 趋势与数据区间按此时长截取，其余指标仍为该任务完整监测窗口口径'
+          : '不限 · 趋势按项目完整监测窗口计算，其余指标同为完整窗口口径');
+    }
+    var html = buildReport(t, d, secs, win);
+    box.innerHTML = '<div class="doc">' +
+      '<div class="doc-nav" id="dnav">' + SECS.filter(function (s) { return secs.indexOf(s[0]) >= 0; })
+        .map(function (s, i) { return '<div class="dtab' + (i === 0 ? ' on' : '') + '" data-a="sec-' + s[0] + '">' + s[1] + '</div>'; })
+        .join('') + '</div>' + html + '</div>';
+
+    box.querySelectorAll('.dtab').forEach(function (el) {
+      el.onclick = function () {
+        box.querySelectorAll('.dtab').forEach(function (x) { x.classList.remove('on'); });
+        el.classList.add('on');
+        var target = document.getElementById(el.dataset.a);
+        if (target) window.scrollTo({ top: target.getBoundingClientRect().top + window.scrollY - 60, behavior: 'smooth' });
+      };
+    });
+    document.getElementById('expMd').onclick = function () {
+      dl(mdReport(t, d, secs, win), t.brand + '-AI洞察报告.md', 'text/markdown');
+    };
+    paintReportCharts(t, d);
+  }
+
+  function buildReport(t, d, secs, win) {
     var qs = d.questions || [];
     var avgOf = function (arr) { return arr.length ? arr.reduce(function (a, b) { return a + b; }, 0) / arr.length : 0; };
     var tr = d.trends || {};
@@ -242,13 +306,19 @@
     var comp = d.comp || [];
     var cite = d.cite || {};
     var out = '';
+    var W = winTrend(t, d, win);
 
     var has = function (k) { return secs.indexOf(k) >= 0; };
 
     /* ---------- 01 ---------- */
     if (has('01')) {
-      var concl = S.diagnose(t, d);
+      var concl = S.diagnose(t, d, W.win ? { slope: W.slope, vol: W.vol, days: W.days } : null);
       out += hero('01', '「' + t.brand + '」品牌 AI 洞察报告概览', 'Executive Summary of AI Brand Insight Report', 'sec-01') +
+        (W.win ? '<div class="notice blue sec"><div><b>输出时间长度：' +
+          S.esc(S.dateLabel(W.win)) + '</b>（' + W.win.f + ' ~ ' + W.win.t + '）' +
+          (W.win.clipped ? '（受该项目监测窗口限制，已按交集截取）' : '') +
+          (W.note ? '。' + S.esc(W.note) : '') +
+          '。趋势与数据区间按此时长截取，其余指标仍为该任务完整监测窗口口径。</div></div>' : '') +
         '<div class="grid g2 sec">' +
         '<div class="card"><div class="card-head"><div><h3>监测 AI 大模型平台</h3><p>覆盖主流生成式 AI 大模型平台</p></div>' +
         '<span class="tag blue">共 ' + (t.platforms || []).length + ' 个</span></div>' +
@@ -264,7 +334,9 @@
         '<div class="kv"><span>类目</span><b>' + S.esc(t.cat) + '</b></div>' +
         '<div class="kv"><span>品牌名称</span><b>' + S.esc(t.brand) + '</b></div>' +
         '<div class="kv"><span>创建日期</span><b>' + S.esc(t.created) + '</b></div>' +
-        '<div class="kv"><span>数据区间</span><b>' + (d.range ? d.range[0] + ' ~ ' + d.range[1] : '—') + '</b></div>' +
+        '<div class="kv"><span>数据区间</span><b>' + (W.win
+          ? W.win.f + ' ~ ' + W.win.t + '（' + S.esc(S.dateLabel(W.win)) + '）'
+          : (d.range ? d.range[0] + ' ~ ' + d.range[1] : '—')) + '</b></div>' +
         '<div class="kv"><span>官网地址</span><b>' + (d.website ? S.esc(d.website) : '—') + '</b></div>' +
         '</div></div></div>' +
 
@@ -506,7 +578,9 @@
     }
 
     out += '<div class="notice blue" style="margin-top:16px"><div>' +
-      '<b>数据口径</b>：数据区间 ' + (d.range ? d.range[0] + ' ~ ' + d.range[1] : '—') +
+      '<b>数据口径</b>：数据区间 ' + (W.win
+        ? W.win.f + ' ~ ' + W.win.t + '（输出时间长度 ' + S.dateLabel(W.win) + '；趋势按此时长截取）'
+        : (d.range ? d.range[0] + ' ~ ' + d.range[1] : '—')) +
       '；监测平台 ' + (t.platforms || []).join('、') + '；共 ' + qs.length + ' 条意图、' +
       Math.max(0, comp.length - 1) + ' 个竞品。报告由本站规则引擎基于原站真实接口数据装配，' +
       '所有指标可回溯至「品牌监控 · 监控看板」。第 03 章的消费者画像、口碑印象与购买场景' +
@@ -615,11 +689,14 @@
   }
 
   /* ---------- Markdown ---------- */
-  function mdReport(t, d, secs) {
+  function mdReport(t, d, secs, win) {
     var qs = d.questions || [];
     var L = [];
     L.push('# 「' + t.brand + '」品牌 AI 洞察报告\n');
-    L.push('> 数据区间：' + (d.range ? d.range[0] + ' ~ ' + d.range[1] : '—') +
+    var W2 = winTrend(t, d, win);
+    L.push('> 数据区间：' + (W2.win
+        ? W2.win.f + ' ~ ' + W2.win.t + '（输出时间长度 ' + S.dateLabel(W2.win) + '）'
+        : (d.range ? d.range[0] + ' ~ ' + d.range[1] : '—')) +
       ' ｜ 监测平台：' + (t.platforms || []).join('、') +
       ' ｜ 采集时间：2026-12-11\n');
 
@@ -633,7 +710,7 @@
       L.push('| 创建日期 | ' + t.created + ' |');
       L.push('| 官网地址 | ' + (d.website || '—') + ' |');
       L.push('\n**核心结论**\n');
-      S.diagnose(t, d).forEach(function (c) {
+      S.diagnose(t, d, W2.win ? { slope: W2.slope, vol: W2.vol, days: W2.days } : null).forEach(function (c) {
         L.push('- ' + c.replace(/<[^>]+>/g, ''));
       });
     }

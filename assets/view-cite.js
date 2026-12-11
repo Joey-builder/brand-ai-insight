@@ -23,6 +23,8 @@
   /* ---------------- 入口 ---------------- */
   function render(root, params) {
     var tid = params.get('task') ? +params.get('task') : 0;
+    /* ?len=N 直达：把时长换算成区间，非法值回落「不限」 */
+    state.date = S.dateFromParams(params);
     root.innerHTML = '<div class="page-head fade"><div><h1>引用分析</h1>' +
       '<p>正在加载引用明细…</p></div></div>' +
       '<div class="loading"><div class="spin"></div>读取引用数据</div>';
@@ -81,7 +83,7 @@
     f.bind(root, function (k, v) {
       if (k === 'task') { App.go('#/cite' + (+v ? '?task=' + v : '')); return; }
       if (k === 'date') {
-        state.date = v || { p: 'all', f: '', t: '' };
+        state.date = S.normalizeDate(v);
         if (state.taskId && !S.inRange(S.task(state.taskId), state.date.f, state.date.t)) state.taskId = 0;
         paint(root);
       }
@@ -401,7 +403,7 @@
     if (S.dateActive(state.date) && !S.inRange(t, state.date.f, state.date.t)) {
       box.innerHTML = '<div class="card">' + S.empty('该项目在所选时间范围内没有引用数据',
         '「' + S.esc(t.brand) + '」的监测窗口为 ' + S.rangeText(t.s, t.e) +
-        '，与当前所选区间（' + S.dateLabel(state.date) + '）没有交集。') +
+        '，与当前所选时间（' + S.rangeMeta(state.date) + '）没有交集。') +
         '<div style="margin-top:10px"><button class="btn sm" id="clrDate2">改回全部时间</button></div></div>';
       var b2 = document.getElementById('clrDate2');
       if (b2) b2.onclick = function () {

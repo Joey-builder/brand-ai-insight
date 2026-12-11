@@ -43,7 +43,7 @@
   };
 
   /* ---------------- 引用 / 问答 懒加载 ---------------- */
-  var VER = '122';
+  var VER = '131';
 
   function lazy(getter, file, key) {
     return function () {
@@ -317,7 +317,7 @@
   };
 
   /* 生成一段基于数据的诊断结论 */
-  S.diagnose = function (t, d) {
+  S.diagnose = function (t, d, trend) {
     var out = [];
     var lv = S.level(t.vis);
     var catAvg = t.catAvg != null ? t.catAvg : 0;
@@ -357,11 +357,17 @@
             '平台间分歧显著，品牌在不同模型中被描述成不同的样子。'));
     }
 
-    var td = S.trendDir(t.slope);
-    if (t.slope != null) {
-      out.push('监测区间内可见度趋势' + td.txt +
-        '（斜率 ' + (t.slope >= 0 ? '+' : '') + (t.slope * 100).toFixed(2) + 'pp/期，波动率 ' +
-        (t.vol != null ? (t.vol * 100).toFixed(2) : '—') + '）。');
+    /* 趋势句：传了 trend 覆盖值（报告按时间长度截取）时改写口径 */
+    var useSlope = (trend && trend.slope != null) ? trend.slope : t.slope;
+    var useVol = (trend && trend.slope != null) ? trend.vol : t.vol;
+    var td = S.trendDir(useSlope);
+    if (useSlope != null) {
+      out.push((trend ? '所选时间长度（' + trend.days + ' 天）内' : '监测区间内') + '可见度趋势' + td.txt +
+        '（斜率 ' + (useSlope >= 0 ? '+' : '') + (useSlope * 100).toFixed(2) + 'pp/期，波动率 ' +
+        (useVol != null ? (useVol * 100).toFixed(2) : '—') + '）。');
+    } else if (trend) {
+      out.push('所选时间长度（' + trend.days + ' 天）内有效样本不足，无法判定趋势；' +
+        '可见度等其余指标仍为该任务完整监测窗口口径。');
     }
     return out;
   };
@@ -401,6 +407,16 @@
     return mx || (S.meta && S.meta.updated) || '';
   };
 
+  /* 数据集里最早的日期：时长超出可用范围时用于收敛 */
+  S.minDate = function () {
+    var mn = '';
+    S.tasks.forEach(function (t) {
+      if (t.s && (!mn || String(t.s) < mn)) mn = t.s;
+      if (t.e && (!mn || String(t.e) < mn)) mn = t.e;
+    });
+    return mn;
+  };
+
   S.addDays = function (iso, n) {
     if (!iso) return '';
     var d = new Date(String(iso).slice(0, 10) + 'T00:00:00');
@@ -410,34 +426,162 @@
     return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
   };
 
+  /* 两个日期间的天数（含首尾）；日期非法返回 null */
+  S.daysBetween = function (f, t) {
+    if (!f || !t) return null;
+    var a = new Date(String(f).slice(0, 10) + 'T00:00:00');
+    var b = new Date(String(t).slice(0, 10) + 'T00:00:00');
+    if (isNaN(a.getTime()) || isNaN(b.getTime())) return null;
+    var n = Math.round((b - a) / 86400000) + 1;
+    return n > 0 ? n : null;
+  };
+
+  /* ================= 时间长度 ================= */
+  S.DURS = [7, 14, 30, 60, 90, 180];
+  S.DUR_MIN = 1;
+  S.DUR_MAX = 3650;
+
+  /* 天数校验：返回 {ok, n} 或 {ok:false, msg}。空 / 0 / 负数 / 小数 / 超限都算无效 */
+  S.parseDays = function (raw) {
+    var s = String(raw == null ? '' : raw).trim();
+    if (!s) return { ok: false, msg: '请先填写天数' };
+    if (!/^\d+$/.test(s)) return { ok: false, msg: '只能填 1–3650 之间的整数天' };
+    var n = parseInt(s, 10);
+    if (!n || n < S.DUR_MIN) return { ok: false, msg: '天数至少为 1' };
+    if (n > S.DUR_MAX) return { ok: false, msg: '最多 ' + S.DUR_MAX + ' 天' };
+    return { ok: true, n: n };
+  };
+
+  /* 以数据基准日为终点，往前推 n 天；超出数据覆盖范围时收敛到最早日期并标记 clamped */
+  S.rangeByDays = function (n) {
+    var base = S.dataDate();
+    if (!base) return { p: 'all', f: '', t: '', d: null };
+    var want = Math.max(S.DUR_MIN, Math.min(S.DUR_MAX, parseInt(n, 10) || 0));
+    var f = S.addDays(base, -(want - 1));
+    var mn = S.minDate();
+    var clamped = false;
+    if (mn && f && f < mn) { f = mn; clamped = true; }
+    var real = S.daysBetween(f, base) || want;
+    return { p: String(real), f: f, t: base, d: real, clamped: clamped, want: want };
+  };
+
+  /* 把任意来源的时间状态收敛成 {p,f,t,d}：非法值一律回到「全部时间」 */
+  S.normalizeDate = function (v) {
+    if (!v || typeof v !== 'object') return { p: 'all', f: '', t: '', d: null };
+    var ok = function (x) { return /^\d{4}-\d{2}-\d{2}$/.test(String(x || '')) ? String(x) : ''; };
+    var f = ok(v.f), t = ok(v.t);
+    if (f && t && t < f) { var tmp = f; f = t; t = tmp; }
+    if (!f && !t) return { p: 'all', f: '', t: '', d: null };
+    var d = (f && t) ? S.daysBetween(f, t) : null;
+    return { p: d ? String(d) : 'range', f: f, t: t, d: d };
+  };
+
+  /* 从 URL 参数读时长：?len=7 → 近 7 天；非法/缺省一律回落「不限」 */
+  S.dateFromParams = function (params) {
+    var raw = params && params.get ? params.get('len') : '';
+    var q = S.parseDays(raw || '');
+    if (!q.ok) return { p: 'all', f: '', t: '', d: null };
+    return S.rangeByDays(q.n);
+  };
+
   S.presetRange = function (k) {
     var base = S.dataDate();
-    if (k === 'all') return { p: 'all', f: '', t: '' };
+    if (k === 'all') return { p: 'all', f: '', t: '', d: null };
     if (k === 'month') {
       var m = base ? base.slice(0, 7) : '';
-      return { p: 'month', f: m ? m + '-01' : '', t: base };
+      var f = m ? m + '-01' : '';
+      return { p: 'month', f: f, t: base, d: S.daysBetween(f, base) };
     }
-    var n = parseInt(k, 10) || 30;
-    return { p: k, f: S.addDays(base, -(n - 1)), t: base };
+    return S.rangeByDays(parseInt(k, 10) || 30);
   };
 
   S.dateLabel = function (v) {
-    if (!v || v.p === 'all' || (!v.f && !v.t)) return '全部时间';
-    if (v.p === '7' || v.p === '30' || v.p === '90') return '近 ' + v.p + ' 天';
-    if (v.p === 'month') return '本月';
+    v = S.normalizeDate(v);
+    if (v.p === 'all') return '全部时间';
+    var base = S.dataDate();
+    if (v.d && v.t === base && v.f === S.addDays(base, -(v.d - 1))) return '近 ' + v.d + ' 天';
+    if (v.f && v.t && v.f.slice(0, 7) === v.t.slice(0, 7) && v.f.slice(8) === '01' && v.t === base) return '本月';
     if (v.f && v.t && v.f === v.t) return v.f.slice(5) + ' 当天';
     if (v.f && v.t) return v.f.slice(5) + ' ~ ' + v.t.slice(5);
     if (v.f) return v.f.slice(5) + ' 起';
     return '至 ' + (v.t || '').slice(5);
   };
 
+  /* 筛选器触发按钮上的文案：明确写出这是「时长」还是「区间」 */
+  S.dateTriggerText = function (v) {
+    v = S.normalizeDate(v);
+    if (v.p === 'all') return '时长：不限';
+    var base = S.dataDate();
+    if (v.d && v.t === base && v.f === S.addDays(base, -(v.d - 1))) return '时长：近 ' + v.d + ' 天';
+    if (v.f && v.t && v.f.slice(0, 7) === v.t.slice(0, 7) && v.f.slice(8) === '01' && v.t === base) return '时长：本月';
+    return '区间：' + S.dateLabel(v);
+  };
+
   S.dateActive = function (v) { return !!(v && (v.f || v.t)); };
+
+  /* 用于正文/说明的短标签：区分「时间长度」与「自定义区间」 */
+  S.rangeMeta = function (v) {
+    v = S.normalizeDate(v);
+    if (v.p === 'all') return '时间长度 不限';
+    var base = S.dataDate();
+    if (v.d && v.t === base && v.f === S.addDays(base, -(v.d - 1))) return '时间长度 近 ' + v.d + ' 天';
+    return '区间 ' + S.dateLabel(v);
+  };
+
+  /* ================= 趋势序列（供报告按时间长度截取） ================= */
+  /* points: [{d,v,n}]；win: {f,t} 或 null。返回截取后的序列（日期升序） */
+  S.sliceTrend = function (points, win) {
+    var arr = (points || []).slice();
+    if (!win || (!win.f && !win.t)) return arr;
+    return arr.filter(function (p) {
+      if (win.f && p.d < win.f) return false;
+      if (win.t && p.d > win.t) return false;
+      return true;
+    });
+  };
+
+  /* 单品牌场景：把所选时间长度收敛到该项目自身的监测窗口内；无交集返回 null */
+  S.clipWin = function (win, t) {
+    if (!win || (!win.f && !win.t)) return null;
+    var w = S.windowOf(t);
+    var f = win.f || (w ? w.s : '');
+    var e = win.t || (w ? w.e : '');
+    if (w) {
+      if (w.e < f || w.s > e) return null;
+      if (f < w.s) f = w.s;
+      if (e > w.e) e = w.e;
+    }
+    var d = S.daysBetween(f, e);
+    if (!d) return null;
+    return { p: String(d), f: f, t: e, d: d, clipped: (f !== win.f || e !== win.t) };
+  };
+
+  /* 最小二乘斜率，单位 指标/天；与构建期 Python 的 slope_of 同口径 */
+  S.slopeOf = function (points) {
+    var pts = [];
+    (points || []).forEach(function (p, i) { if (p.v != null) pts.push([i, p.v]); });
+    if (pts.length < 2) return null;
+    var mx = 0, my = 0;
+    pts.forEach(function (q) { mx += q[0]; my += q[1]; });
+    mx /= pts.length; my /= pts.length;
+    var den = 0, num = 0;
+    pts.forEach(function (q) { den += (q[0] - mx) * (q[0] - mx); num += (q[0] - mx) * (q[1] - my); });
+    return den ? num / den : null;
+  };
+
+  /* 总体标准差；有效点 < 3 返回 null（与构建期一致） */
+  S.pstdev = function (points) {
+    var vs = (points || []).filter(function (p) { return p.v != null; }).map(function (p) { return p.v; });
+    if (vs.length < 3) return null;
+    var m = vs.reduce(function (a, b) { return a + b; }, 0) / vs.length;
+    var s = vs.reduce(function (a, b) { return a + (b - m) * (b - m); }, 0) / vs.length;
+    return Math.sqrt(s);
+  };
 
   /* ================= 可搜索筛选器 =================
      items: [{k, t:'select'|'multi'|'date', icon, value, options:[{v,l,s}], all, ph, width}]
      用法: var f = S.filters(items); box.innerHTML = f.html; f.bind(root, cb);
      选择/关闭时回调 cb(key, value, item) */
-  var PRESETS = [['all', '全部时间'], ['7', '近 7 天'], ['30', '近 30 天'], ['90', '近 90 天'], ['month', '本月']];
   var OPEN = null;
 
   function cloneVal(v) { return Array.isArray(v) ? v.slice() : v; }
@@ -483,25 +627,44 @@
   }
 
   function dateHtml(it) {
-    var v = it.value || { p: 'all' };
+    var v = S.normalizeDate(it.value);
+    var base = S.dataDate();
+    var isDur = v.d && v.t === base && v.f === S.addDays(base, -(v.d - 1));
+    var span = S.daysBetween(S.minDate(), base);
     return '<div class="field datef" data-k="' + it.k + '">' +
       '<span class="ico">' + S.icon('cal', 14) + '</span>' +
-      '<button type="button" class="pk-trig"><span class="pk-lbl">' + S.esc(S.dateLabel(v)) +
-      '</span><span class="pk-caret">▾</span></button>' +
+      '<button type="button" class="pk-trig" title="时间长度"><span class="pk-lbl">' +
+      S.esc(S.dateTriggerText(v)) + '</span><span class="pk-caret">▾</span></button>' +
       '<div class="pk-pop pk-pop-date" hidden>' +
-      '<div class="pk-presets">' + PRESETS.map(function (p) {
-        return '<button type="button" class="pk-p' + (v.p === p[0] ? ' on' : '') + '" data-p="' + p[0] + '">' + p[1] + '</button>';
-      }).join('') + '</div>' +
-      '<div class="pk-dates"><input type="date" class="pk-f" value="' + (v.f || '') + '" max="' + S.dataDate() + '">' +
-      '<span>~</span><input type="date" class="pk-t" value="' + (v.t || '') + '" max="' + S.dataDate() + '"></div>' +
-      '<div class="pk-tip">按项目监测窗口与所选区间是否有交集筛选；数据基准日 ' + S.dataDate() + '</div>' +
+      '<div class="pk-sec">时间长度</div>' +
+      '<div class="pk-durs">' +
+      S.DURS.map(function (n) {
+        return '<button type="button" class="pk-dur' + (isDur && v.d === n ? ' on' : '') +
+          '" data-d="' + n + '">' + n + ' 天</button>';
+      }).join('') +
+      '<button type="button" class="pk-dur pk-dur-all' + (v.p === 'all' ? ' on' : '') +
+      '" data-d="all">全部</button>' +
+      '</div>' +
+      '<div class="pk-drow"><span>自定义</span>' +
+      '<input class="pk-dn" type="number" min="' + S.DUR_MIN + '" max="' + S.DUR_MAX + '" step="1" value="' +
+      (v.d || '') + '" placeholder="30"><span>天</span>' +
+      '<button type="button" class="btn sm primary pk-dgo">应用</button></div>' +
+      '<div class="pk-dmsg" hidden></div>' +
+      '<div class="pk-sec">或指定起止日期</div>' +
+      '<div class="pk-dates"><input type="date" class="pk-f" value="' + (v.f || '') + '" max="' + base + '">' +
+      '<span>~</span><input type="date" class="pk-t" value="' + (v.t || '') + '" max="' + base + '"></div>' +
+      '<div class="pk-tip">时间长度以数据基准日 ' + base + ' 为终点往前推；数据覆盖 ' +
+      (span || '—') + ' 天，超出会收敛到最早日期。按项目监测窗口与所选区间是否有交集筛选。</div>' +
       '<div class="pk-foot"><button type="button" class="btn sm ghost pk-all">全部时间</button>' +
-      '<button type="button" class="btn sm primary pk-apply">应用</button></div>' +
+      '<button type="button" class="btn sm primary pk-apply">应用区间</button></div>' +
       '</div></div>';
   }
 
   document.addEventListener('click', function () {
     if (OPEN && OPEN.close) OPEN.close(false);
+  });
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape' && OPEN && OPEN.close) OPEN.close(false);
   });
 
   S.filters = function (items, opts) {
@@ -529,12 +692,13 @@
             if (!opened) return;
             opened = false;
             pop.hidden = true;
+            pop.style.transform = '';
             if (OPEN === api) OPEN = null;
             if (apply) {
               cb(it.k, val, it);
             } else {
               val = cloneVal(it.value);
-              lbl.innerHTML = S.esc(it.t === 'date' ? S.dateLabel(it.value) : labelOf(it, it.value));
+              lbl.innerHTML = S.esc(it.t === 'date' ? S.dateTriggerText(it.value) : labelOf(it, it.value));
             }
           }
 
@@ -545,6 +709,12 @@
             OPEN = api;
             opened = true;
             pop.hidden = false;
+            pop.style.transform = '';
+            /* 浮层超出视口时整体左移，避免被右边裁掉 */
+            var pr = pop.getBoundingClientRect();
+            var over = pr.right - (window.innerWidth - 10);
+            if (over > 0) pop.style.transform = 'translateX(-' + Math.ceil(over) + 'px)';
+            else if (pr.left < 10) pop.style.transform = 'translateX(' + Math.ceil(10 - pr.left) + 'px)';
             var q = pop.querySelector('.pk-q');
             if (q) { q.value = ''; flt(''); q.focus(); }
           };
@@ -603,33 +773,97 @@
             return;
           }
 
-          /* --- 日期型 --- */
+          /* --- 日期 / 时间长度型 --- */
           var fEl = pop.querySelector('.pk-f');
           var tEl = pop.querySelector('.pk-t');
-          pop.querySelectorAll('.pk-p').forEach(function (b) {
+          var dEl = pop.querySelector('.pk-dn');
+          var msg = pop.querySelector('.pk-dmsg');
+
+          function say(text, bad) {
+            if (!msg) return;
+            if (!text) { msg.hidden = true; msg.textContent = ''; msg.className = 'pk-dmsg'; return; }
+            msg.hidden = false;
+            msg.textContent = text;
+            msg.className = 'pk-dmsg' + (bad ? ' bad' : '');
+          }
+
+          /* 把 val 同步到输入框、chips、触发按钮文案（skipInputs=true 时不回写日期框，避免改一半就被纠正） */
+          function paint(skipInputs) {
+            var v2 = S.normalizeDate(val);
+            var base = S.dataDate();
+            var isDur = v2.d && v2.t === base && v2.f === S.addDays(base, -(v2.d - 1));
+            if (fEl && !skipInputs) fEl.value = v2.f || '';
+            if (tEl && !skipInputs) tEl.value = v2.t || '';
+            pop.querySelectorAll('.pk-dur').forEach(function (b) {
+              b.classList.toggle('on', b.dataset.d === 'all'
+                ? v2.p === 'all'
+                : (!!isDur && String(v2.d) === b.dataset.d));
+            });
+            if (dEl) { dEl.value = v2.d || ''; dEl.classList.remove('bad'); }
+            lbl.innerHTML = S.esc(S.dateTriggerText(v2));
+          }
+
+          /* 应用一个时间长度（天数） */
+          function applyDays(n) {
+            if (!opened) return;
+            var base = S.dataDate();
+            if (!base) { say('缺少数据基准日，无法按时长筛选', true); return; }
+            var r = S.rangeByDays(n);
+            val = r;
+            paint();
+            if (r.clamped) {
+              say('数据覆盖不足 ' + r.want + ' 天，已按实际 ' + r.d + ' 天（' + r.f + ' ~ ' + r.t + '）计算', false);
+              if (window.App && App.toast) App.toast('数据仅覆盖 ' + r.d + ' 天，已按实际区间计算');
+            } else {
+              say('');
+            }
+            close(true);
+          }
+
+          pop.querySelectorAll('.pk-dur').forEach(function (b) {
             b.onclick = function () {
-              val = S.presetRange(b.dataset.p);
-              if (fEl) fEl.value = val.f || '';
-              if (tEl) tEl.value = val.t || '';
-              lbl.innerHTML = S.esc(S.dateLabel(val));
-              close(true);
+              if (b.dataset.d === 'all') {
+                val = { p: 'all', f: '', t: '', d: null };
+                paint(); say('');
+                close(true);
+                return;
+              }
+              applyDays(parseInt(b.dataset.d, 10));
             };
           });
+
+          var dGo = pop.querySelector('.pk-dgo');
+          function applyCustom() {
+            var p = S.parseDays(dEl ? dEl.value : '');
+            if (!p.ok) {
+              if (dEl) dEl.classList.add('bad');
+              say(p.msg, true);
+              return;
+            }
+            applyDays(p.n);
+          }
+          if (dGo) dGo.onclick = applyCustom;
+          if (dEl) {
+            dEl.oninput = function () { dEl.classList.remove('bad'); say(''); };
+            dEl.onkeydown = function (e) {
+              if (e.key === 'Enter') { e.preventDefault(); applyCustom(); }
+            };
+          }
+
           function readInputs() {
             var f = fEl ? fEl.value : '';
             var t = tEl ? tEl.value : '';
             if (f && t && t < f) { var tmp = f; f = t; t = tmp; }
-            val = { p: f || t ? 'custom' : 'all', f: f, t: t };
-            lbl.innerHTML = S.esc(S.dateLabel(val));
+            val = S.normalizeDate({ f: f, t: t });
+            paint(true);
+            say('');
           }
           if (fEl) fEl.onchange = readInputs;
           if (tEl) tEl.onchange = readInputs;
           pop.querySelector('.pk-apply').onclick = function () { readInputs(); close(true); };
           pop.querySelector('.pk-all').onclick = function () {
-            val = { p: 'all', f: '', t: '' };
-            if (fEl) fEl.value = '';
-            if (tEl) tEl.value = '';
-            lbl.innerHTML = '全部时间';
+            val = { p: 'all', f: '', t: '', d: null };
+            paint(); say('');
             close(true);
           };
         });

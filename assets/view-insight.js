@@ -2,6 +2,9 @@
 (function () {
   'use strict';
 
+  /* 趋势时间长度：null = 不限（整段监测窗口） */
+  var INS = { win: null, bad: '' };
+
   function ring(v, size, color) {
     var r = size / 2 - 5, c = 2 * Math.PI * r;
     var pct = Math.max(0, Math.min(100, v || 0)) / 100;
@@ -32,6 +35,10 @@
     if (!t) { root.innerHTML = S.empty('未找到品牌'); return; }
     brands = S.brandList(tid);
 
+    var qlen = S.parseDays(params.get('len') || '');
+    INS.win = qlen.ok ? S.rangeByDays(qlen.n) : null;
+    INS.bad = (params.get('len') && !qlen.ok) ? qlen.msg : '';
+
     root.innerHTML =
       '<div class="page-head fade"><div><h1>品牌洞察</h1>' +
       '<p>单品牌体检：六维指标、跨平台认知一致性、竞品格局、引用结构与意图覆盖，最后给出可解释的诊断结论。</p></div>' +
@@ -40,7 +47,19 @@
       '<button class="btn" id="toDash">监控看板</button>' +
       '<button class="btn primary" id="toBuild">生成报告</button>' +
       '</div></div>' +
+      '<div class="filterbar" id="insBar"><span class="fbar-cap">趋势时间长度</span>' +
+      '<span class="fb-meta" id="insMeta"></span></div>' +
       '<div id="ib"><div class="loading"><div class="spin"></div>正在计算品牌指标…</div></div>';
+
+    var wFilter = S.filters([{ k: 'win', t: 'date', value: INS.win }], { bare: true });
+    document.getElementById('insBar').innerHTML = '<span class="fbar-cap">趋势时间长度</span>' +
+      wFilter.html + '<span class="fb-meta" id="insMeta"></span>';
+    wFilter.bind(document.getElementById('insBar'), function (k, v) {
+      var nv = S.normalizeDate(v);
+      INS.win = nv.p === 'all' ? null : nv;
+      INS.bad = '';
+      paint(document.getElementById('ib'), t, S.detail(tid));
+    });
 
     var bf = S.oneFilter({
       icon: 'eye', value: tid, all: '选择品牌',
@@ -69,10 +88,38 @@
 
   function paint(box, t, d) {
     var lv = S.level(t.vis);
-    var tr = d.trends || {};
+    var trAll = d.trends || {};
+    var win = INS.win ? S.clipWin(INS.win, t) : null;
+    var noOverlap = !!(INS.win && !win);
+    /* 按所选时间长度截取趋势序列；不限时用整段 */
+    var tr = win ? { vis: S.sliceTrend(trAll.vis, win), top3: S.sliceTrend(trAll.top3, win) } : trAll;
     /* 只数有值的点: answerCnt=0 的日期已被置为 null, 不能算进样本 */
     var nValid = (tr.vis || []).filter(function (p) { return p.v != null; }).length;
     var hasTrend = nValid > 3;
+    /* 斜率/波动率：有选择时长时按截取序列重算，否则用构建期全窗口值 */
+    var slope = win ? S.slopeOf(tr.vis) : t.slope;
+    var vol = win ? S.pstdev(tr.vis) : t.vol;
+    var meta2 = document.getElementById('insMeta');
+    if (meta2) {
+      var warn = INS.bad
+        ? '<span class="fb-warn">时间长度无效：' + S.esc(INS.bad) + '，已回落为不限</span> · ' : '';
+      /* 条形区只放一行短标签，完整口径（数据点、KPI 口径）放 title */
+      var short = noOverlap
+        ? '所选『' + S.dateLabel(INS.win) + '』与监测窗口无交集，趋势按整段展示'
+        : (win
+          ? (win.clipped && INS.win.d
+            ? '近 ' + INS.win.d + ' 天 → 实际 ' + win.f + ' ~ ' + win.t + '（' + win.d + ' 天）'
+            : S.rangeMeta(win) + '（' + win.f + ' ~ ' + win.t + '）') +
+            ' · ' + nValid + ' 天有样本，趋势按此重算'
+          : '不限（' + ((d.range || []).join(' ~ ') || '整段监测窗口') + '）');
+      meta2.innerHTML = warn + short;
+      meta2.title = noOverlap
+        ? '所选『' + S.dateLabel(INS.win) + '』与该项目监测窗口（' + S.rangeText(t.s, t.e) + '）没有交集，趋势暂按整段窗口展示'
+        : (win
+          ? S.rangeMeta(win) + '（' + win.f + ' ~ ' + win.t + '）· ' + tr.vis.length + ' 个数据点 / ' +
+            nValid + ' 天有样本 · 趋势图、斜率、波动率按此时长重算，KPI 仍为完整窗口口径'
+          : '不限（整段监测窗口）· 趋势按原站完整窗口计算，KPI 同为完整窗口口径');
+    }
 
     /* ---- 头部 ---- */
     var peers = S.peers(t);
@@ -85,7 +132,9 @@
       '</div>' +
       '<div style="font-size:12.5px;color:#8a94a6;margin-top:5px">' + S.esc(t.cat) + ' · ' + S.esc(t.name) + '</div>' +
       '<div class="kv-grid" style="margin-top:12px">' +
-      '<div class="kv"><span>数据区间</span><b>' + (d.range ? d.range[0] + ' ~ ' + d.range[1] : '—') + '</b></div>' +
+      '<div class="kv"><span>数据区间</span><b>' + (win
+        ? win.f + ' ~ ' + win.t + '（近 ' + win.d + ' 天）'
+        : (d.range ? d.range[0] + ' ~ ' + d.range[1] : '—')) + '</b></div>' +
       '<div class="kv"><span>监测平台</span><b>' + (t.platforms || []).join(' / ') + '</b></div>' +
       '<div class="kv"><span>意图条数</span><b>' + (d.questions || []).length + ' 条</b></div>' +
       '<div class="kv"><span>竞品数量</span><b>' + ((d.comp || []).length ? (d.comp.length - 1) + ' 个' : '未采集') + '</b></div>' +
@@ -97,7 +146,7 @@
       '<div>可见度分 <b style="color:#1f2329">' + Math.min(45, (t.vis || 0) / 0.4 * 45).toFixed(0) + '</b>/45</div>' +
       '<div>位次分 <b style="color:#1f2329">' + (t.rank ? Math.max(0, (1 - (t.rank - 1) / 10)) * 25 : 0).toFixed(0) + '</b>/25</div>' +
       '<div>意图分 <b style="color:#1f2329">' + ((t.hit || 0) * 20).toFixed(0) + '</b>/20</div>' +
-      '<div>稳定分 <b style="color:#1f2329">' + Math.max(0, 10 - (t.vol || 0) * 100).toFixed(0) + '</b>/10</div>' +
+      '<div>稳定分 <b style="color:#1f2329">' + Math.max(0, 10 - (vol || 0) * 100).toFixed(0) + '</b>/10</div>' +
       '</div></div></div>';
 
     /* ---- KPI ---- */
@@ -128,7 +177,8 @@
 
     var gapDays = (tr.vis || []).filter(function (p) { return p.v == null; }).length;
     var trendBox = '<div class="card"><div class="card-head"><div><h3>可见度与 Top3 提及率趋势</h3>' +
-      '<p>' + (t.slope != null ? '趋势判定：' + S.trendDir(t.slope).txt + '（' + (t.slope >= 0 ? '+' : '') + (t.slope * 100).toFixed(2) + 'pp/期）' : '数据点不足，无法判定趋势') + '</p></div></div>' +
+      '<p>' + (win ? '按 ' + S.dateLabel(win) + ' 重算 · ' : '') +
+      (slope != null ? '趋势判定：' + S.trendDir(slope).txt + '（' + (slope >= 0 ? '+' : '') + (slope * 100).toFixed(2) + 'pp/期）' : '数据点不足，无法判定趋势') + '</p></div></div>' +
       (hasTrend ? '<div id="c-trend"></div>' +
         (gapDays ? '<div class="hint" style="margin-top:6px">灰色区间为原站当天未采到样本（answerCnt = 0），已按「无数据」处理并断开折线；这些日期不参与斜率与波动率计算，不能读作可见度归零。</div>' : '')
         : '<div class="empty" style="padding:36px 8px"><b>趋势数据不足</b>' +
@@ -234,8 +284,8 @@
       '<div class="card"><div class="card-head"><div><h3>意图覆盖</h3>' +
       '<p>按意图维度拆分，绿色为已命中比例</p></div></div>' + covHtml + '</div>' +
       '<div class="card"><div class="card-head"><div><h3>诊断结论</h3>' +
-      '<p>规则引擎基于本题指标生成</p></div></div>' +
-      '<div class="callout">' + S.diagnose(t, d).map(function (c) { return '<div style="margin-bottom:6px">· ' + c + '</div>'; }).join('') + '</div>' +
+      '<p>规则引擎基于本题指标生成' + (win ? '，趋势口径为 ' + S.esc(S.dateLabel(win)) : '') + '</p></div></div>' +
+      '<div class="callout">' + S.diagnose(t, d, win ? { slope: slope, vol: vol, days: win.d || S.daysBetween(win.f, win.t) } : null).map(function (c) { return '<div style="margin-bottom:6px">· ' + c + '</div>'; }).join('') + '</div>' +
       '</div></div>' +
 
       (topC.length ?
