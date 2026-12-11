@@ -26,7 +26,7 @@
     if (loading) return loading;
     loading = new Promise(function (res, rej) {
       var s = document.createElement('script');
-      s.src = 'data/detail.js';
+      s.src = 'data/detail.js?v=' + VER;
       s.onload = function () {
         DETAIL = window.__DETAIL__ || {};
         S.detailReady = true;
@@ -43,6 +43,8 @@
   };
 
   /* ---------------- 引用 / 问答 懒加载 ---------------- */
+  var VER = '121';
+
   function lazy(getter, file, key) {
     return function () {
       var cur = getter();
@@ -51,7 +53,7 @@
       if (p) return p;
       p = new Promise(function (res, rej) {
         var s = document.createElement('script');
-        s.src = file;
+        s.src = file + (file.indexOf('?') < 0 ? '?v=' + VER : '');
         s.onload = function () {
           if (key === 'cite') { CITE = window.__CITE__ || {}; loadingCite = null; }
           else { QA = window.__QA__ || {}; loadingQA = null; }
@@ -81,7 +83,7 @@
     if (loadingAI) return loadingAI;
     loadingAI = new Promise(function (res, rej) {
       var s = document.createElement('script');
-      s.src = 'data/ai.js';
+      s.src = 'data/ai.js?v=' + VER;
       s.onload = function () { AIR = window.__AI__ || { brands: {} }; loadingAI = null; res(AIR); };
       s.onerror = function () { loadingAI = null; rej(new Error('ai.js load failed')); };
       document.head.appendChild(s);
