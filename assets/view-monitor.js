@@ -3,7 +3,7 @@
   'use strict';
 
   var PAGE = 20;
-  var st = { q: '', cat: '', status: '', plat: '', sort: 'created', page: 1 };
+  var st = { q: '', cat: '', status: '', plat: '', sort: 'created', page: 1, date: { p: 'all', f: '', t: '' } };
 
   /* ======================= 列表 ======================= */
   function renderList(root, params) {
@@ -18,32 +18,33 @@
       return S.tasks.some(function (t) { return (t.platforms || []).indexOf(p) >= 0; });
     });
 
+    var f = S.filters([
+      { k: 'cat', t: 'select', icon: 'target', value: st.cat, all: '全部品类',
+        options: S.catOptions().map(function (c) { return { v: c, l: c }; }), ph: '搜索品类…', width: 104 },
+      { k: 'status', t: 'select', value: st.status, all: '全部状态',
+        options: [{ v: 'MONITORING', l: '监控中' }, { v: 'STOPPED', l: '已停止' }], ph: '搜索状态…', width: 88 },
+      { k: 'plat', t: 'select', value: st.plat, all: '全部平台',
+        options: plats.map(function (p) { return { v: p, l: p }; }), ph: '搜索平台…', width: 88 },
+      { k: 'sort', t: 'select', icon: 'scale', value: st.sort, all: '按创建时间',
+        options: [['created', '按创建时间'], ['vis', '按 AI 可见度'], ['health', '按健康度'],
+          ['hit', '按意图命中率'], ['rank', '按 AI 排名']].map(function (o) { return { v: o[0], l: o[1] }; }),
+        ph: '搜索排序…', width: 104 },
+      { k: 'date', t: 'date', value: st.date }
+    ], {
+      pre: '<div class="field grow"><span class="ico">' + S.icon('target', 13) + '</span>' +
+        '<input id="fq" placeholder="搜索项目名称 / 品牌 / 品类" value="' + S.esc(st.q) + '"></div>',
+      post: '<button class="btn ghost" id="freset">重置筛选</button>' +
+        '<span class="fb-meta" id="fcount"></span>'
+    });
+
     root.innerHTML =
       '<div class="page-head fade"><div><h1>品牌监控</h1>' +
-      '<p>全部 ' + S.meta.tasks + ' 个监控项目。相比原站列表，这里新增了「AI 可见度 / 排名 / 命中率」三列，便于直接排序定位问题项目。</p></div>' +
+      '<p>全部 ' + S.meta.tasks + ' 个监控项目（含尚未产出数据的在监控任务）。相比原站列表，这里新增了「AI 可见度 / 排名 / 命中率」三列，' +
+      '并支持按监测时间窗口、品类、平台、状态筛选，便于直接定位问题项目。</p></div>' +
       '<div class="head-actions"><button class="btn" id="exp">导出 CSV</button>' +
       '<button class="btn primary" id="newTask">新建监控（说明）</button></div></div>' +
       '<div class="kpis" id="mkpi"></div>' +
-      '<div class="filterbar" style="margin-top:14px">' +
-      '<div class="field grow"><span class="ico">' + S.icon('target', 13) + '</span>' +
-      '<input id="fq" placeholder="搜索项目名称 / 品牌 / 品类" value="' + S.esc(st.q) + '"></div>' +
-      '<div class="field"><select id="fcat"><option value="">全部品类</option>' +
-      S.catOptions().map(function (c) { return '<option' + (c === st.cat ? ' selected' : '') + '>' + S.esc(c) + '</option>'; }).join('') +
-      '</select></div>' +
-      '<div class="field"><select id="fst"><option value="">全部状态</option>' +
-      ['MONITORING', 'STOPPED'].map(function (v) {
-        return '<option value="' + v + '"' + (v === st.status ? ' selected' : '') + '>' +
-          (v === 'MONITORING' ? '监控中' : '已停止') + '</option>';
-      }).join('') + '</select></div>' +
-      '<div class="field"><select id="fpl"><option value="">全部平台</option>' +
-      plats.map(function (p) { return '<option' + (p === st.plat ? ' selected' : '') + '>' + p + '</option>'; }).join('') +
-      '</select></div>' +
-      '<div class="field"><select id="fsort">' +
-      [['created', '按创建时间'], ['vis', '按 AI 可见度'], ['health', '按健康度'], ['hit', '按意图命中率'], ['rank', '按 AI 排名']]
-        .map(function (o) { return '<option value="' + o[0] + '"' + (o[0] === st.sort ? ' selected' : '') + '>' + o[1] + '</option>'; }).join('') +
-      '</select></div>' +
-      '<button class="btn ghost" id="freset">重置</button>' +
-      '</div>' +
+      f.html +
       '<div id="mlist"></div>';
 
     /* KPI */
@@ -55,6 +56,13 @@
       S.kpi({ label: '低于 10% 的项目', value: S.meta.buckets[0], unit: '个', color: '#e8901a', sub: '占比 ' + (S.meta.buckets[0] / have.length * 100).toFixed(0) + '%', sub2: '近乎失声' }) +
       S.kpi({ label: '意图命中率', value: (S.meta.avgHit * 100).toFixed(0), unit: '%', color: '#0f9d58', sub: S.meta.questions + ' 条意图总量', sub2: '问题 × 平台均值' });
 
+    f.bind(root, function (k, v) {
+      if (k === 'date') st.date = v || { p: 'all', f: '', t: '' };
+      else st[k] = v;
+      st.page = 1;
+      paintList();
+    });
+
     bind();
     paintList();
   }
@@ -65,6 +73,7 @@
       if (st.cat && t.cat !== st.cat) return false;
       if (st.status && t.status !== st.status) return false;
       if (st.plat && (t.platforms || []).indexOf(st.plat) < 0) return false;
+      if (!S.inRange(t, st.date.f, st.date.t)) return false;
       if (q) {
         var hay = (t.name + ' ' + t.brand + ' ' + t.cat).toLowerCase();
         if (hay.indexOf(q) < 0) return false;
@@ -126,6 +135,12 @@
     document.querySelectorAll('#mlist tr[data-id]').forEach(function (tr) {
       tr.onclick = function () { App.go('#/monitor/' + tr.dataset.id); };
     });
+
+    var fc = document.getElementById('fcount');
+    if (fc) {
+      fc.innerHTML = '筛出 <b>' + total + '</b> / ' + S.tasks.length + ' 个项目' +
+        (S.dateActive(st.date) ? ' · ' + S.dateLabel(st.date) : '');
+    }
   }
 
   function bind() {
@@ -135,14 +150,10 @@
       clearTimeout(timer);
       timer = setTimeout(function () { st.q = q.value; st.page = 1; paintList(); }, 200);
     };
-    ['fcat|cat', 'fst|status', 'fpl|plat', 'fsort|sort'].forEach(function (pair) {
-      var p = pair.split('|');
-      var el = document.getElementById(p[0]);
-      el.onchange = function () { st[p[1]] = el.value; st.page = 1; paintList(); };
-    });
     document.getElementById('freset').onclick = function () {
       st.q = ''; st.cat = ''; st.status = ''; st.plat = ''; st.sort = 'created'; st.page = 1;
-      App.go('#/monitor');
+      st.date = { p: 'all', f: '', t: '' };
+      App.go('#/monitor?r=' + Date.now());
     };
     document.getElementById('exp').onclick = function () { exportCSV(filtered()); };
     document.getElementById('newTask').onclick = function () {
@@ -481,22 +492,143 @@
 
   /* ---- 优化内容追踪 ---- */
   function paintOpt(box, t, d) {
+    var plats = (t.platforms || []);
     box.innerHTML =
-      '<div class="card"><div class="card-head"><div><h3>优化内容追踪</h3>' +
-      '<p>用于监测自有内容被 AI 引用的变化，依赖「品牌内容资产库」导入内容</p></div>' +
-      S.tag('待补充', 'amber') + '</div>' +
-      '<div class="notice" style="margin-bottom:14px"><div><b>为什么这里是空的</b>：' +
-      '该页签的数据来自「品牌内容资产库」，需要先在原站上传并导入内容，系统才会追踪这些内容被 AI 引用的次数。' +
-      '本次采集的账号内容资产库为空（默认库 0 个文件），因此原站该页签本身也是空态。' +
-      '本站不做数据编造，如实呈现为「待补充」。</div></div>' +
+      '<div class="card"><div class="card-head"><div><h3>自有内容资产追踪</h3>' +
+      '<p>原站页签：监测自己导入的内容被 AI 引用了多少次</p></div>' +
+      S.tag('无数据来源', 'grey') + '</div>' +
+      '<div class="notice" style="margin-bottom:14px"><div><b>这一块为什么是空的</b>：' +
+      '该页签依赖「品牌内容资产库」，需要先在原站上传并导入内容，系统才会追踪这些内容的引用次数。' +
+      '本次采集的账号内容资产库为空（默认库 0 个文件），原站该页签本身也是空态。本站不做数据编造，' +
+      '因此不用模板数字填充；下方改为用<b>已有的引用与问答数据</b>推导「内容优化机会」，' +
+      '同样可以回答「该补什么内容、补到哪」。</div></div>' +
       '<div class="grid g4">' +
-      [['已导入内容数', '0'], ['昨日引用次数', '—'], ['总引用次数', '—'], ['覆盖 AI 平台', '—']].map(function (x) {
+      [['已导入内容数', '0'], ['昨日引用次数', '—'], ['总引用次数', '—'], ['覆盖 AI 平台', plats.length + ' 个']].map(function (x) {
         return '<div class="card tight" style="box-shadow:none;border:1px solid #eef1f6">' +
           '<div style="font-size:12px;color:#8a94a6">' + x[0] + '</div>' +
           '<div style="font-size:22px;font-weight:700;margin-top:4px;color:#c3ccdb">' + x[1] + '</div></div>';
       }).join('') + '</div>' +
-      '<div class="empty" style="padding:40px 8px"><b>暂无监测内容</b>' +
-      '在原站导入内容后，此处会展示：来源网站引用分布、标签分布、AI 平台分布，以及每条内容的昨日/累计引用次数。</div>' +
+      '</div>' +
+      '<div id="optOpp" style="margin-top:14px"><div class="loading"><div class="spin"></div>' +
+      '正在汇总引用与问答数据，推导优化机会…</div></div>';
+
+    Promise.all([
+      S.loadCite().catch(function () { return null; }),
+      S.loadQA().catch(function () { return null; })
+    ]).then(function () {
+      var host = document.getElementById('optOpp');
+      if (!host) return;
+      host.innerHTML = optOppHtml(t, d);
+    });
+  }
+
+  /* 用引用结构 + 问答明细推导「内容优化机会」 */
+  function optOppHtml(t, d) {
+    var C = S.citeAll();
+    var Q = S.qaAll();
+    var rec = (C.tasks || {})[t.id] || null;
+    var cur = rec ? (rec.t2 || rec.t1) : null;
+    var selfMedia = {};
+    (cur && cur.media || []).forEach(function (m) { if (m.n) selfMedia[m.n] = m.p || 0; });
+
+    /* 品类内同批项目 */
+    var peers = S.tasks.filter(function (x) { return x.cat === t.cat && x.id !== t.id; });
+    var pm = {}, pOff = [], pTop3 = [], peerN = 0;
+    peers.forEach(function (x) {
+      var r = (C.tasks || {})[x.id];
+      if (!r) return;
+      var c = r.t2 || r.t1;
+      if (!c) return;
+      peerN++;
+      (c.media || []).forEach(function (m) {
+        if (!m.n) return;
+        var g = pm[m.n] || (pm[m.n] = { n: m.n, s: 0, k: 0 });
+        g.s += (m.p || 0); g.k++;
+      });
+      var o = (c.lvl || []).filter(function (y) { return y.n === '官网/百科/官媒'; })[0];
+      if (o && o.p != null) pOff.push(o.p);
+      var t3 = (c.media || []).slice(0, 3).reduce(function (a, b) { return a + (b.p || 0); }, 0);
+      if (t3) pTop3.push(t3);
+    });
+    var catMedia = Object.keys(pm).map(function (k) {
+      return { n: k, p: pm[k].s / Math.max(1, peerN), k: pm[k].k };
+    }).sort(function (a, b) { return b.p - a.p; });
+    var peerGate = Math.max(2, Math.round(peerN * 0.2));
+    var gapMedia = peerN ? catMedia.filter(function (m) {
+      return !selfMedia[m.n] && m.k >= peerGate;
+    }).slice(0, 8) : [];
+
+    var selfOff = (cur && (cur.lvl || []).filter(function (x) { return x.n === '官网/百科/官媒'; })[0] || {}).p;
+    var selfTop3 = (cur && cur.media || []).slice(0, 3).reduce(function (a, b) { return a + (b.p || 0); }, 0);
+    var avg = function (a) { return a.length ? a.reduce(function (x, y) { return x + y; }, 0) / a.length : null; };
+
+    /* 全平台零可见的问题 */
+    var qrec = (Q.tasks || {})[t.id] || null;
+    var blanks = [];
+    if (qrec) {
+      (qrec.qs || []).forEach(function (q, i) {
+        var vs = (qrec.cells || []).filter(function (c) { return c[0] === i; }).map(function (c) { return c[2] || 0; });
+        if (vs.length && vs.every(function (v) { return v === 0; })) blanks.push({ q: q.q, d: q.d });
+      });
+    }
+
+    var catOff = avg(pOff), catTop3 = avg(pTop3);
+    var noPeer = !peerN;
+    var peerNote = noPeer
+      ? '品类「' + S.esc(t.cat || '未分类') + '」下暂无同批可比项目'
+      : '品类 ' + peerN + ' 个同批项目均值';
+
+    var kpis = '<div class="kpis">' +
+      S.kpi({ label: '待补内容问题', value: blanks.length, unit: ' 条',
+        color: blanks.length ? '#d93b3b' : '#0f9d58', sub: '全部平台均未提及本品' }) +
+      S.kpi({ label: '可抢占媒体缺口', value: noPeer ? '—' : gapMedia.length, unit: noPeer ? '' : ' 个',
+        sub: noPeer ? '缺少同品类对比样本' : '品类高频引用、本品尚未进入' }) +
+      S.kpi({ label: noPeer ? '官媒占比' : '官媒占比 vs 品类', value: S.fmt.pct(selfOff),
+        sub: noPeer ? peerNote : '品类均值 ' + S.fmt.pct(catOff),
+        color: selfOff != null && catOff != null && selfOff < catOff ? '#e8901a' : '#0f9d58' }) +
+      S.kpi({ label: 'TOP3 媒体集中度', value: S.fmt.pct(selfTop3),
+        sub: noPeer ? peerNote : '品类均值 ' + S.fmt.pct(catTop3) }) +
+      '</div>';
+
+    var qHtml = blanks.length
+      ? blanks.slice(0, 10).map(function (x, i) {
+        return '<div class="rankrow"><div class="no">' + (i + 1) + '</div>' +
+          '<div class="nm" style="white-space:normal;line-height:1.5">' + S.esc(x.q) +
+          '<em>' + S.esc((x.d || '').replace('维度', '')) + '</em></div>' +
+          S.tag('零可见', 'red') + '</div>';
+      }).join('')
+      : '<div class="empty" style="padding:26px 8px">该项目没有全平台零可见的问题。</div>';
+
+    var mHtml = gapMedia.length
+      ? gapMedia.map(function (m, i) {
+        return '<div class="rankrow"><div class="no">' + (i + 1) + '</div>' +
+          '<div class="nm">' + S.esc(m.n) + '<em>品类 ' + m.k + ' 个项目引用 · 平均贡献 ' +
+          (m.p * 100).toFixed(1) + '%</em></div>' +
+          '<div class="val" style="flex:0 0 54px">' + (m.p * 100).toFixed(1) + '%</div></div>';
+      }).join('')
+      : (noPeer
+        ? '<div class="empty" style="padding:26px 8px">品类「' + S.esc(t.cat || '未分类') +
+          '」下没有其它已产出引用数据的项目，无法做媒体缺口横向对比。可在同品类下补充竞品监控项目后再看本项。</div>'
+        : '<div class="empty" style="padding:26px 8px">本品已覆盖品类内主要被引媒体。</div>');
+
+    return '<div class="card"><div class="card-head"><div><h3>内容优化机会（可由现有数据推导）</h3>' +
+      '<p>问题缺口来自「AI 问答表现」，媒体缺口来自「引用分析」，均按同品类项目横向对比</p></div></div>' +
+      kpis +
+      '<div class="grid g2" style="margin-top:12px">' +
+      '<div><div style="font-size:12.5px;font-weight:650;margin-bottom:6px">最该补的问题（全部平台零可见）</div>' +
+      qHtml + '</div>' +
+      '<div><div style="font-size:12.5px;font-weight:650;margin-bottom:6px">最该抢占的媒体（品类高频、本品缺失）</div>' +
+      mHtml + '</div></div>' +
+      ((selfOff != null && avg(pOff) != null) ? '<div class="notice blue" style="margin-top:12px"><div><b>信源结构判断</b>：' +
+        '本品官媒/百科占比 <b>' + S.fmt.pct(selfOff) + '</b>，品类均值 <b>' + S.fmt.pct(avg(pOff)) + '</b>，' +
+        (selfOff >= avg(pOff) + 0.05
+          ? '权威信源已高于同品类，进一步投放官媒的边际收益下降，重点转向 UGC 与测评类内容的覆盖广度。'
+          : selfOff <= avg(pOff) - 0.05
+            ? '权威信源明显弱于同品类，应优先争取官媒、百科与官网收录，再补 UGC 铺量。'
+            : '与同品类基本持平，可按「问题缺口优先」的顺序安排内容。') +
+        '</div></div>' : '') +
+      '<div class="hint" style="margin-top:10px">说明：本条不等同于原站「优化内容追踪」——原站追踪的是账号自己导入的内容，' +
+      '本站没有内容资产库数据，因此改为从引用结构和问答矩阵推导可执行的内容缺口，所有数字均可回溯到对应模块。</div>' +
       '</div>';
   }
 

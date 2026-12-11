@@ -35,19 +35,21 @@
     root.innerHTML =
       '<div class="page-head fade"><div><h1>品牌洞察</h1>' +
       '<p>单品牌体检：六维指标、跨平台认知一致性、竞品格局、引用结构与意图覆盖，最后给出可解释的诊断结论。</p></div>' +
-      '<div class="head-actions">' +
-      '<div class="field"><span class="ico">' + S.icon('eye', 14) + '</span><select id="selBrand">' +
-      brands.map(function (b) {
-        return '<option value="' + b.id + '"' + (b.id === tid ? ' selected' : '') + '>' +
-          S.esc(b.brand) + ' · ' + S.esc(b.cat) + '</option>';
-      }).join('') + '</select></div>' +
+      '<div class="head-actions" id="insHead">' +
       '<button class="btn" id="toIntent">意图分析</button>' +
       '<button class="btn" id="toDash">监控看板</button>' +
       '<button class="btn primary" id="toBuild">生成报告</button>' +
       '</div></div>' +
       '<div id="ib"><div class="loading"><div class="spin"></div>正在计算品牌指标…</div></div>';
 
-    document.getElementById('selBrand').onchange = function () { App.go('#/insight?task=' + this.value); };
+    var bf = S.oneFilter({
+      icon: 'eye', value: tid, all: '选择品牌',
+      ph: '搜索品牌 / 品类…',
+      options: brands.map(function (b) { return { v: b.id, l: b.brand, s: b.cat }; })
+    }, function (v) { if (v) App.go('#/insight?task=' + v); });
+    document.getElementById('insHead').insertAdjacentHTML('afterbegin', bf.html);
+    bf.bind(root);
+
     document.getElementById('toIntent').onclick = function () { App.go('#/intent?task=' + tid); };
     document.getElementById('toDash').onclick = function () { App.go('#/monitor/' + tid); };
     document.getElementById('toBuild').onclick = function () { App.go('#/build?task=' + tid); };
@@ -248,10 +250,13 @@
             '<td class="num"><b>' + S.fmt.num(c.n) + '</b></td></tr>';
         }).join('') + '</tbody></table></div></div>' : '') +
 
-      '<div class="notice blue" style="margin-top:14px"><div><b>数据边界</b>：' +
-      '原站报告中「AI 眼中的你」的定性描述（大模型对品牌的自然语言评价）、消费者画像、口碑印象，需由大模型对原始回答做归纳，本次采集未包含这些文本。' +
-      '本站因此不对该部分做任何编造，改以<b>可计算的平台差异、一致性指数与意图覆盖</b>替代。' +
-      '如需完整定性版报告，见「洞察报告输出 · 原站样例」。</div></div>';
+      '<div id="insAI" style="margin-top:14px"></div>' +
+
+      '<div class="notice blue" style="margin-top:14px"><div><b>数据说明</b>：' +
+      '本页上半部分的指标（可见度 / 排名 / 一致性 / 意图覆盖）全部由结构化数据实时计算；' +
+      '下方的「AI 认知画像 / 消费者画像 / 口碑印象」取自平台「洞察报告 · AI 章节」的大模型归纳结果，' +
+      '原文照录、不做改写，也<b>不参与</b>上方指标计算。若该品牌在原站尚未生成 AI 章节，此处会明确说明缺口。' +
+      '完整定性版报告见「洞察报告输出 · 原站样例」。</div></div>';
 
     /* ---- 画图 ---- */
     if (hasTrend) {
@@ -284,6 +289,106 @@
         return { label: r.name, value: r.pct * 100 };
       }), { fmt: function (v) { return v.toFixed(1) + '%'; } });
     }
+
+    paintAI(t);
+  }
+
+  /* ---- AI 认知画像 / 消费者画像 / 口碑印象（洞察报告 AI 章节） ---- */
+  function paintAI(t) {
+    var host = document.getElementById('insAI');
+    if (!host) return;
+    host.innerHTML = '<div class="card" style="padding:26px;text-align:center;color:#9aa5b8;font-size:12.5px">' +
+      '正在读取 AI 认知章节…</div>';
+    S.loadAI().then(function () {
+      var p = S.aiBrand(t.brand);
+      if (!p) {
+        host.innerHTML = '<div class="card"><div class="card-head"><div><h3>AI 认知画像</h3>' +
+          '<p>同一品牌在不同模型眼中是什么样、消费者结构与口碑正负面</p></div>' +
+          S.tag('该品牌无章节', 'grey') + '</div>' +
+          '<div class="notice"><div><b>为什么这一块是空的</b>：平台只为 <b>' + S.aiCount() +
+          '</b> 个品牌生成过「洞察报告 · AI 章节」，本品牌不在其中。该章节由原站大模型对回答原文归纳，' +
+          '本站不做模板文填充。如需补齐，需在原站对该品牌跑一次洞察报告。</div></div></div>';
+        return;
+      }
+      var plats = p.p || [];
+      var cp = p.cp || {}, rp = p.rp || {}, ps = p.ps || {}, sb = p.sb || {};
+      var po = rp.po || [], ne = rp.ne || [];
+      var sc = ps.sc || [];
+
+      host.innerHTML =
+        '<div class="card"><div class="card-head"><div><h3>AI 认知画像</h3>' +
+        '<p>每个模型给出的一句话评价与该模型自己提炼的正负标签' +
+        (p.d ? '（洞察任务 #' + p.t + ' · ' + S.esc(p.d) + '）' : '') + '</p></div>' +
+        '<span class="tag blue">' + plats.length + ' 个模型</span></div>' +
+        '<div class="grid g2" style="gap:10px">' +
+        plats.map(function (x) {
+          return '<div class="quote-card" style="margin:0">' +
+            '<div class="qh">' + S.tag(x.p, 'blue') + '</div>' +
+            '<div class="qt" style="color:#1f2329">' + S.esc(x.o || '—') + '</div>' +
+            '<div class="taglist">' +
+            (x.po || []).map(function (g) { return '<span class="chip" style="background:#e8f6ee;color:#0f7a44">+' + S.esc(g) + '</span>'; }).join('') +
+            (x.ne || []).map(function (g) { return '<span class="chip" style="background:#fdecec;color:#c0392b">−' + S.esc(g) + '</span>'; }).join('') +
+            '</div></div>';
+        }).join('') + '</div>' +
+        ((p.co || []).length ? '<div style="margin-top:14px"><div style="font-size:12.5px;font-weight:650;margin-bottom:6px">' +
+          '跨模型共性认知</div>' + p.co.map(function (c) {
+            return '<div class="stat-line" style="display:block;padding:7px 0">' +
+              '<div style="display:flex;justify-content:space-between;gap:10px">' +
+              '<b style="font-size:12.5px">' + S.esc(c.t) + '</b>' +
+              '<span class="tag ' + (c.n >= 4 ? 'green' : 'amber') + '">' + (c.n || 0) + ' / ' + plats.length + '</span></div>' +
+              '<div style="font-size:12px;color:#5c6675;line-height:1.7">' + S.esc(c.s) + '</div></div>';
+          }).join('') + '</div>' : '') +
+        ((p.di || []).length ? '<div style="margin-top:10px"><div style="font-size:12.5px;font-weight:650;margin-bottom:6px">' +
+          '模型分歧点</div>' + p.di.map(function (c) {
+            return '<div class="quote-card" style="margin-bottom:6px"><div class="qh">' + S.tag('分歧', 'amber') +
+              '<b style="font-size:12.5px">' + S.esc(c.t) + '</b></div>' +
+              '<div class="qt">' + S.esc(c.s) + '</div></div>';
+          }).join('') + '</div>' : '') +
+        (p.cs ? '<div class="notice" style="margin-top:10px"><div><b>一致性结论</b>：' + S.esc(p.cs) + '</div></div>' : '') +
+        '</div>' +
+
+        '<div class="grid g2" style="margin-top:14px">' +
+        '<div class="card"><div class="card-head"><div><h3>消费者画像</h3>' +
+        '<p>受众结构判断，' + (cp.dim || []).length + ' 个维度</p></div>' +
+        ((cp.tags || []).length ? '<span class="tag blue">' + S.esc(cp.tags.join(' / ')) + '</span>' : '') + '</div>' +
+        ((cp.dim || []).length ? cp.dim.map(function (x) {
+          return '<div class="stat-line"><span>' + S.esc(x.l) + '</span><b>' + S.esc(x.v) + '</b></div>';
+        }).join('') : '<div class="empty" style="padding:20px 6px">该章节未给出画像维度</div>') +
+        '</div>' +
+        '<div class="card"><div class="card-head"><div><h3>口碑印象</h3>' +
+        '<p>正面 ' + po.length + ' 条 · 负面 ' + ne.length + ' 条</p></div></div>' +
+        '<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">' +
+        '<div><div style="font-size:12px;font-weight:650;color:#0f7a44;margin-bottom:5px">正面</div>' +
+        (po.map(function (x) {
+          return '<div style="font-size:12px;line-height:1.7;padding:5px 0;border-bottom:1px dashed #eef1f6">+ ' +
+            S.esc(x.t) + '</div>';
+        }).join('') || '<div class="hint">未列出</div>') + '</div>' +
+        '<div><div style="font-size:12px;font-weight:650;color:#c0392b;margin-bottom:5px">负面</div>' +
+        (ne.map(function (x) {
+          return '<div style="font-size:12px;line-height:1.7;padding:5px 0;border-bottom:1px dashed #eef1f6">− ' +
+            S.esc(x.t) + '</div>';
+        }).join('') || '<div class="hint">未列出</div>') + '</div></div></div>' +
+        '</div>' +
+
+        (sc.length ? '<div class="card" style="margin-top:14px"><div class="card-head"><div><h3>购买场景</h3>' +
+          '<p>AI 认为该品类被购买的真实触发场景</p></div>' +
+          ((ps.tags || []).length ? '<span class="tag grey">' + S.esc(ps.tags.join(' / ')) + '</span>' : '') + '</div>' +
+          '<div class="grid g3" style="gap:8px">' + sc.map(function (x) {
+            return '<div class="card tight" style="box-shadow:none;border:1px solid #eef1f6">' +
+              '<b style="font-size:12.5px">' + S.esc(x.t) + '</b>' +
+              '<div style="font-size:11.5px;color:#5c6675;line-height:1.65;margin-top:4px">' + S.esc(x.s) + '</div></div>';
+          }).join('') + '</div></div>' : '') +
+
+        ((sb.seg || []).length ? '<div class="card" style="margin-top:14px"><div class="card-head"><div><h3>替代品分段</h3>' +
+          '<p>AI 在回答「不买它还能买谁」时给出的分段替代集合</p></div></div>' +
+          (sb.seg || []).map(function (g) {
+            return '<div class="stat-line" style="align-items:flex-start"><span style="flex:0 0 72px">' +
+              S.esc(g.l) + '</span><b style="text-align:left;font-weight:400">' +
+              (g.b || []).map(function (b) { return '<span class="chip">' + S.esc(b) + '</span>'; }).join('') + '</b></div>';
+          }).join('') + '</div>' : '');
+    }).catch(function () {
+      host.innerHTML = '';
+    });
   }
 
   window.ViewInsight = { render: render };

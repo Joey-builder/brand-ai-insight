@@ -5,10 +5,17 @@
   var DIMS = ['品类维度', '品牌维度', '场景维度'];
   var SCENES = ['功能/效果', '价格预算', '使用场景/条件', '人群身份', '风格/口碑'];
 
-  var state = { taskId: null, filter: null };
+  var state = { taskId: null, filter: null, plats: [] };
+
+  /* 按已选平台过滤后的平台明细 */
+  function pArr(q) {
+    return (q.p || []).filter(function (p) {
+      return !state.plats.length || state.plats.indexOf(p.c) >= 0;
+    });
+  }
 
   function avgVis(q) {
-    var vs = q.p.map(function (p) { return p.vis || 0; });
+    var vs = pArr(q).map(function (p) { return p.vis || 0; });
     return vs.length ? vs.reduce(function (a, b) { return a + b; }, 0) / vs.length : 0;
   }
 
@@ -37,19 +44,17 @@
     root.innerHTML =
       '<div class="page-head fade"><div><h1>意图分析</h1>' +
       '<p>把品牌的监控问题还原成意图地图：哪些意图已被 AI 记住、哪些完全空白、空白里哪条最值得先做。</p></div>' +
-      '<div class="head-actions">' +
-      '<div class="field"><span class="ico">' + S.icon('target', 14) + '</span>' +
-      '<select id="selBrand">' + brands.map(function (b) {
-        return '<option value="' + b.id + '"' + (b.id === tid ? ' selected' : '') + '>' +
-          S.esc(b.brand) + ' · ' + S.esc(b.cat) + '</option>';
-      }).join('') + '</select></div>' +
+      '<div class="head-actions" id="intHead">' +
       '<button class="btn" id="toInsight">查看品牌体检</button>' +
       '</div></div>' +
       '<div id="intentBody"><div class="loading"><div class="spin"></div>正在加载意图明细…</div></div>';
 
-    document.getElementById('selBrand').onchange = function () {
-      App.go('#/intent?task=' + this.value);
-    };
+    var bf = S.oneFilter({
+      icon: 'target', value: tid, all: '选择品牌', ph: '搜索品牌 / 品类…',
+      options: brands.map(function (b) { return { v: b.id, l: b.brand, s: b.cat }; })
+    }, function (v) { if (v) App.go('#/intent?task=' + v); });
+    document.getElementById('intHead').insertAdjacentHTML('afterbegin', bf.html);
+    bf.bind(root);
     document.getElementById('toInsight').onclick = function () {
       App.go('#/insight?task=' + tid);
     };
@@ -130,9 +135,10 @@
     var opps = qs.map(function (q) {
       var a = avgVis(q);
       var weight = sceneWeight(q.scene);
+      var pn = pArr(q).length;
       return {
         q: q.q, dim: q.dim, scene: q.scene, vis: a, hit: a > 0,
-        plats: q.p.length, score: (1 - a) * q.p.length * weight, hot: q.hot,
+        plats: pn, score: pn ? (1 - a) * pn * weight : 0, hot: q.hot,
         spread: spreadOf(q)
       };
     }).sort(function (a, b) { return b.score - a.score; });
@@ -175,13 +181,17 @@
       });
     }
 
-    var plats = S.allPlatforms().filter(function (p) {
+    var platsAll = S.allPlatforms().filter(function (p) {
       return qs.some(function (q) { return q.p.some(function (x) { return x.c === p; }); });
     });
+    var plats = state.plats.length
+      ? platsAll.filter(function (p) { return state.plats.indexOf(p) >= 0; })
+      : platsAll;
+    if (!plats.length) { plats = platsAll; state.plats = []; }
 
     var trs = filtered.map(function (q, i) {
       var pmap = {};
-      q.p.forEach(function (p) { pmap[p.c] = p; });
+      pArr(q).forEach(function (p) { pmap[p.c] = p; });
       var a = avgVis(q);
       var lvTxt = a > 0 ? '<span class="tag green">命中</span>' : '<span class="tag grey">空白</span>';
       return '<tr>' +
@@ -234,7 +244,15 @@
       concl.push('全部意图均已有露出，机会分接近 0，当前不存在「需求存在但品牌完全没被提到」的空白意图。');
     }
 
+    var pf = S.filters([{
+      k: 'plat', t: 'multi', icon: 'module', value: state.plats, all: '全部平台',
+      options: platsAll.map(function (p) { return { v: p, l: p }; }), ph: '搜索平台…'
+    }], { bare: true });
+
     box.innerHTML =
+      (platsAll.length > 1 ? '<div class="filterbar">' + pf.html +
+        '<span class="fb-meta">' + (state.plats.length ? '仅统计 ' + plats.join(' / ') : '统计全部 ' + platsAll.length + ' 个平台') +
+        '；均值、命中与机会分随平台选择重算</span></div>' : '') +
       '<div class="grid g2 fade">' +
       '<div class="card"><div class="card-head"><div><h3>意图矩阵</h3>' +
       '<p>行 = 意图维度，列 = 场景标签，颜色越深代表该格平均可见度越高</p></div>' +
@@ -268,6 +286,12 @@
       '</div>';
 
     /* ---------- 交互 ---------- */
+    if (platsAll.length > 1) {
+      pf.bind(box, function (k, v) {
+        state.plats = v || [];
+        paint(box, t, d);
+      });
+    }
     box.querySelectorAll('.mcell').forEach(function (c) {
       c.onclick = function () {
         var dm = c.dataset.dm, sc = c.dataset.sc;
@@ -281,7 +305,7 @@
   }
 
   function spreadOf(q) {
-    var arr = q.p.filter(function (p) { return p.vis != null; });
+    var arr = pArr(q).filter(function (p) { return p.vis != null; });
     if (arr.length < 2) return null;
     var hi = arr[0], lo = arr[0];
     arr.forEach(function (p) { if (p.vis > hi.vis) hi = p; if (p.vis < lo.vis) lo = p; });

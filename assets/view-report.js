@@ -126,7 +126,8 @@
       (d ? Math.max(0, (d.comp || []).length - 1) : 0) + ' 个竞品 · ' +
       (d ? (d.cite.top || []).length : 0) + ' 条引用内容 · ' +
       (d ? (d.platStats || []).length : 0) + ' 个平台。' +
-      '定性描述（消费者画像 / 口碑印象）本期无数据来源，将在报告中标注待补充。</div></div>' +
+      '定性描述（消费者画像 / 口碑印象 / 购买场景）取自平台「洞察报告 · AI 章节」，' +
+      (S.aiBrand(t.brand) ? '该品牌已有对应章节。' : '该品牌暂无对应章节，报告中会说明缺口。') + '</div></div>' +
 
       '<div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px">' +
       '<button class="btn" id="back1b">上一步</button>' +
@@ -205,7 +206,7 @@
     document.getElementById('toBuild').onclick = function () { App.go('#/build?task=' + tid); };
     document.getElementById('expPdf').onclick = function () { window.print(); };
 
-    S.loadDetail().then(function () {
+    Promise.all([S.loadDetail(), S.loadAI().catch(function () { return null; })]).then(function () {
       var d = S.detail(tid);
       var box = document.getElementById('rbody');
       if (!d) { box.innerHTML = S.empty('该品牌暂无数据', '无法生成报告。'); return; }
@@ -227,13 +228,15 @@
         dl(mdReport(t, d, secs), t.brand + '-AI洞察报告.md', 'text/markdown');
       };
       paintReportCharts(t, d);
-    }).catch(function () {
-      document.getElementById('rbody').innerHTML = S.empty('明细加载失败', '请通过本地 HTTP 服务打开。');
+    }).catch(function (e) {
+      if (window.console && console.error) console.error('report build failed:', e && (e.stack || e.message || e));
+      document.getElementById('rbody').innerHTML = S.empty('报告装配失败', '请刷新重试；若持续出现，请查看浏览器控制台。');
     });
   }
 
   function buildReport(t, d, secs) {
     var qs = d.questions || [];
+    var avgOf = function (arr) { return arr.length ? arr.reduce(function (a, b) { return a + b; }, 0) / arr.length : 0; };
     var tr = d.trends || {};
     var plat = d.platStats || [];
     var comp = d.comp || [];
@@ -383,11 +386,7 @@
           }).join('');
         })() + '</div></div>' +
 
-        '<div class="card sec"><div class="card-head"><div><h3>消费者画像与口碑印象</h3>' +
-        '<p>原站该部分由大模型对原始回答做归纳</p></div>' + S.tag('待补充', 'amber') + '</div>' +
-        '<div class="notice"><div><b>待补充原因</b>：消费者画像（年龄段 / 性别 / 家庭状态 / 城市层级 / 消费观念）与口碑印象（正面 / 负面各 4 条）' +
-        '需要大模型对每个「问题 × 平台」的原始回答文本做语义归纳。本次采集只包含结构化指标（可见度、提及位置、引用次数），' +
-        '未包含回答原文，因此无法生成这两节。本站不做模板文填充，如实标注为待补充。</div></div></div>';
+        portraitSec(t);
     }
 
     /* ---------- 04 ---------- */
@@ -398,7 +397,6 @@
         if (!byDim[k]) byDim[k] = [];
         q.p.forEach(function (p) { if (p.vis != null) byDim[k].push(p.vis); });
       });
-      var avgOf = function (arr) { return arr.length ? arr.reduce(function (a, b) { return a + b; }, 0) / arr.length : 0; };
 
       out += hero('04', '「' + t.brand + '」AI 引用分析', 'Brand AI Citation Analysis', 'sec-04') +
         '<div class="sec"><h4>在 AI 决策链路中的曝光现状</h4>' +
@@ -511,10 +509,68 @@
       '<b>数据口径</b>：数据区间 ' + (d.range ? d.range[0] + ' ~ ' + d.range[1] : '—') +
       '；监测平台 ' + (t.platforms || []).join('、') + '；共 ' + qs.length + ' 条意图、' +
       Math.max(0, comp.length - 1) + ' 个竞品。报告由本站规则引擎基于原站真实接口数据装配，' +
-      '所有指标可回溯至「品牌监控 · 监控看板」。定性描述部分因缺少回答原文而标注待补充。' +
+      '所有指标可回溯至「品牌监控 · 监控看板」。第 03 章的消费者画像、口碑印象与购买场景' +
+      (S.aiBrand(t.brand) ? '取自平台「洞察报告 · AI 章节」，为原站大模型归纳结果。' : '该品牌尚未生成 AI 洞察章节，报告中已说明缺口。') +
       '采集时间 2026-12-11。</div></div>';
 
     return out;
+  }
+
+  /* ---- 第 03 章：消费者画像 / 口碑印象 / 购买场景（AI 章节） ---- */
+  function portraitSec(t) {
+    var p = S.aiBrand(t.brand);
+    if (!p) {
+      return '<div class="card sec"><div class="card-head"><div><h3>消费者画像与口碑印象</h3>' +
+        '<p>取自平台「洞察报告 · AI 章节」的大模型归纳结果</p></div>' + S.tag('该品牌无章节', 'grey') + '</div>' +
+        '<div class="notice"><div><b>为什么这一节是空的</b>：截至采集日，平台只为 <b>' + S.aiCount() +
+        '</b> 个品牌生成过「AI 章节」，本报告对应的品牌不在其中。该章节需要原站大模型对回答原文做归纳，' +
+        '本站不做模板文填充；如需补齐，需要在原站对该品牌跑一次洞察报告。</div></div></div>';
+    }
+    var cp = p.cp || {}, rp = p.rp || {}, ps = p.ps || {};
+    var dims = cp.dim || [];
+    var po = rp.po || [], ne = rp.ne || [];
+    var sc = ps.sc || [];
+
+    var repCard = function (title, arr, color, bg, sign) {
+      return '<div style="font-size:12px;font-weight:650;color:' + color + ';margin:2px 0 6px">' +
+        title + '（' + arr.length + '）</div>' +
+        (arr.length ? arr.map(function (x) {
+          return '<div class="quote-card" style="margin-bottom:6px">' +
+            '<div class="qt" style="color:#1f2329">' + sign + S.esc(x.t) + '</div>' +
+            ((x.g || []).length ? '<div class="taglist">' + x.g.map(function (g) {
+              return '<span class="chip" style="background:' + bg + ';color:' + color + '">' + S.esc(g) + '</span>';
+            }).join('') + '</div>' : '') + '</div>';
+        }).join('') : '<div class="hint">该章节未列出</div>');
+    };
+
+    return '<div class="sec"><h4>消费者画像与口碑印象</h4>' +
+      '<p>来自平台「洞察报告 · AI 章节」的大模型归纳结果（洞察任务 #' + p.t +
+      (p.d ? ' · ' + S.esc(p.d) : '') + '），非本站生成</p>' +
+      '<div class="grid g2">' +
+      '<div class="card"><div class="card-head"><div><h3>消费者画像</h3>' +
+      '<p>受众结构判断，共 ' + dims.length + ' 个维度</p></div>' +
+      ((cp.tags || []).length ? '<span class="tag blue">' + S.esc(cp.tags.join(' / ')) + '</span>' : '') + '</div>' +
+      (dims.length ? dims.map(function (x) {
+        return '<div class="stat-line"><span>' + S.esc(x.l) + '</span><b>' + S.esc(x.v) + '</b></div>';
+      }).join('') : '<div class="empty" style="padding:20px 6px">该章节未给出画像维度</div>') +
+      (cp.s ? '<div class="callout" style="margin-top:10px">' + S.esc(cp.s) + '</div>' : '') +
+      '</div>' +
+      '<div class="card"><div class="card-head"><div><h3>口碑印象</h3>' +
+      '<p>正面 ' + po.length + ' 条 · 负面 ' + ne.length + ' 条，按原始表述保留</p></div></div>' +
+      repCard('正面', po, '#0f7a44', '#e8f6ee', '+ ') +
+      '<div style="height:8px"></div>' +
+      repCard('负面', ne, '#c0392b', '#fdecec', '− ') +
+      '</div></div>' +
+
+      (sc.length ? '<div class="card sec"><div class="card-head"><div><h3>购买场景分布</h3>' +
+        '<p>AI 认为该品类被购买的真实触发场景，可与意图维度交叉看</p></div>' +
+        ((ps.tags || []).length ? '<span class="tag grey">' + S.esc(ps.tags.join(' / ')) + '</span>' : '') + '</div>' +
+        '<div class="grid g3" style="gap:8px">' + sc.map(function (x) {
+          return '<div class="card tight" style="box-shadow:none;border:1px solid #eef1f6">' +
+            '<b style="font-size:12.5px">' + S.esc(x.t) + '</b>' +
+            '<div style="font-size:11.5px;color:#5c6675;line-height:1.65;margin-top:4px">' + S.esc(x.s) + '</div></div>';
+        }).join('') + '</div></div>' : '') +
+      '</div>';
   }
 
   function hero(num, title, en, id) {
@@ -614,7 +670,30 @@
             (c.top3 == null ? '—' : (c.top3 * 100).toFixed(1) + '%') + ' |');
         });
       }
-      L.push('\n> **待补充**：消费者画像与口碑印象需大模型对回答原文做语义归纳，本次采集不含回答原文，故不生成。\n');
+      var ap = S.aiBrand(t.brand);
+      if (ap) {
+        if ((ap.cp.dim || []).length) {
+          L.push('\n### 消费者画像\n');
+          L.push('| 维度 | 结论 |');
+          L.push('| --- | --- |');
+          ap.cp.dim.forEach(function (x) { L.push('| ' + x.l + ' | ' + x.v + ' |'); });
+          if ((ap.cp.tags || []).length) L.push('\n标签：' + ap.cp.tags.join('、') + '\n');
+        }
+        if ((ap.rp.po || []).length || (ap.rp.ne || []).length) {
+          L.push('\n### 口碑印象\n');
+          L.push('**正面**');
+          (ap.rp.po || []).forEach(function (x) { L.push('- ' + x.t + '（' + (x.g || []).join('/') + '）'); });
+          L.push('\n**负面**');
+          (ap.rp.ne || []).forEach(function (x) { L.push('- ' + x.t + '（' + (x.g || []).join('/') + '）'); });
+        }
+        if ((ap.ps.sc || []).length) {
+          L.push('\n### 购买场景\n');
+          ap.ps.sc.forEach(function (x) { L.push('- ' + x.t + '：' + x.s); });
+        }
+        L.push('\n> 以上定性内容来自平台「洞察报告 · AI 章节」（洞察任务 #' + ap.t + '），为原站大模型归纳结果。\n');
+      } else {
+        L.push('\n> **无 AI 洞察章节**：该品牌尚未在原站生成 AI 定性章节，消费者画像与口碑印象暂缺。\n');
+      }
     }
     if (secs.indexOf('04') >= 0) {
       L.push('\n## 04 AI 引用分析\n');
@@ -662,9 +741,8 @@
       '<div class="head-actions"><button class="btn" id="back">返回生成器</button></div></div>' +
       '<div class="notice blue" style="margin-bottom:14px"><div>' +
       '<b>对照点</b>：原站报告的第 03 章包含大模型逐平台的自然语言评价（如「大王GOO.N是一个被天使系列撑起口碑…」）、' +
-      '共识/分歧标签、消费者画像与口碑印象——这些需要回答原文。本站的数据层没有这部分文本，' +
-      '所以本站在第 03 章改用<b>可计算的平台差异与一致性指数</b>，并明确标注待补充。' +
-      '本页保留原文，方便你判断是否要补采。</div></div>' +
+      '共识/分歧标签、消费者画像与口碑印象。本站已把「洞察报告 · AI 章节」的结构化结果接入' +
+      '（覆盖 ' + S.aiCount() + ' 个品牌），报告第 03 章可直接呈现；本页保留原文，方便逐句对照。</div></div>' +
       '<div class="doc" id="sdoc">' +
       '<div class="hero-sec"><div class="num">00</div>' +
       '<h2>「<em>' + S.esc(s.brand) + '</em>」原站报告 · 原文</h2>' +

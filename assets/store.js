@@ -43,7 +43,7 @@
   };
 
   /* ---------------- 引用 / 问答 懒加载 ---------------- */
-  var VER = '121';
+  var VER = '122';
 
   function lazy(getter, file, key) {
     return function () {
@@ -91,6 +91,23 @@
     return loadingAI;
   };
   S.ai = function (brand) { return (AIR && AIR.brands && AIR.brands[brand]) || null; };
+
+  /* 品牌名可能带后缀（如「海尔洗衣机」），做一次包含匹配 */
+  S.aiBrand = function (name) {
+    if (!AIR || !AIR.brands) return null;
+    var b = AIR.brands;
+    if (b[name]) return b[name];
+    var best = null, bestLen = 0;
+    for (var k in b) {
+      if (k === name) return b[k];
+      if (name && (name.indexOf(k) >= 0 || k.indexOf(name) >= 0)) {
+        if (k.length > bestLen) { best = b[k]; bestLen = k.length; }
+      }
+    }
+    return best;
+  };
+  S.aiCount = function () { return (AIR && AIR.meta && AIR.meta.n) || 0; };
+  S.aiReady = function () { return !!AIR; };
 
   /* ---------------- 查找 ---------------- */
   S.task = function (id) {
@@ -176,6 +193,7 @@
     module: 'M2 6.5h12M2 9.5h12M6.5 2v12M9.5 2v12',
     scale: 'M8 2v12M3 8h10M3 8 1 12h4zM13 8l-2 4h4z',
     dot: 'M8 6a2 2 0 1 0 0 4 2 2 0 0 0 0-4z',
+    cal: 'M2.5 4h11v9.5h-11zM2.5 7h11M5.5 2.2v3M10.5 2.2v3M5.5 9.5h1.2M9.3 9.5h1.2',
     arrow: 'M3 8h10M9 4l4 4-4 4',
     info: 'M8 1.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13zm0 3v.01M8 7v4'
   };
@@ -307,14 +325,19 @@
 
     out.push('「' + t.brand + '」当前 AI 可见度 <b>' + pct(t.vis) + '</b>，在「' + t.cat + '」品类 ' +
       (t.catN || 1) + ' 个监控项目中位列第 <b>' + (t.catRank || '—') + '</b>，' +
-      '高于/低于品类均值 ' + (diff >= 0 ? '+' : '') + (diff * 100).toFixed(1) + 'pp，属' +
+      ((t.catN || 1) <= 1
+        ? '该品类目前仅此 1 个项目，暂无同品类均值可比，属'
+        : (diff >= 0 ? '高于' : '低于') + '品类均值 ' + Math.abs(diff * 100).toFixed(1) + 'pp，属') +
       ({ a: '领先梯队', b: '达标区间', c: '偏弱区间', d: '失声区间', na: '无数据状态' }[lv.k]) + '。');
 
     if (t.selfRank) {
-      out.push('在竞品集合中排名第 <b>' + t.selfRank + '</b> 位' +
-        (t.gap != null ? '，与头名相差 <b>' + (t.gap * 100).toFixed(1) + 'pp</b>' : '') +
-        (t.gap != null && t.gap < 0.05 ? '，竞争位置接近头部，重点在于守住并扩大首位提及。' :
-          (t.gap != null && t.gap > 0.25 ? '，与头部差距明显，需优先解决内容供给。' : '。')));
+      out.push(t.selfRank === 1
+        ? '在竞品集合中位列第 <b>1</b> 位，即当前竞品范围内的头名' +
+          (t.gap != null && t.gap >= 0.05 ? '，领先第二名 <b>' + (t.gap * 100).toFixed(1) + 'pp</b>，重点在于守住位置。' : '，但与追赶者差距不足 5pp，优势并不稳固。')
+        : '在竞品集合中排名第 <b>' + t.selfRank + '</b> 位' +
+          (t.gap != null ? '，与头名相差 <b>' + (t.gap * 100).toFixed(1) + 'pp</b>' : '') +
+          (t.gap != null && t.gap < 0.05 ? '，竞争位置接近头部，重点在于守住并扩大首位提及。' :
+            (t.gap != null && t.gap > 0.25 ? '，与头部差距明显，需优先解决内容供给。' : '。')));
     } else {
       out.push('该任务未采集到竞品排名数据，竞争位置无法判断。');
     }
@@ -341,6 +364,289 @@
         (t.vol != null ? (t.vol * 100).toFixed(2) : '—') + '）。');
     }
     return out;
+  };
+
+  /* ================= 时间窗口 ================= */
+  /* 项目的监测窗口来自 core.js 的 s/e；反向或缺失视为「无窗口」 */
+  S.windowOf = function (t) {
+    if (!t || !t.s || !t.e) return null;
+    if (String(t.e) < String(t.s)) return null;
+    return { s: t.s, e: t.e };
+  };
+
+  /* from/to 任一为空即视为该侧不限；无窗口的项目只在「全部时间」下纳入 */
+  S.inRange = function (t, from, to) {
+    if (!from && !to) return true;
+    var w = S.windowOf(t);
+    if (!w) return false;
+    if (from && w.e < from) return false;
+    if (to && w.s > to) return false;
+    return true;
+  };
+
+  S.rangeText = function (s, e) {
+    if (!s && !e) return '尚未产生数据';
+    if (s && e && String(e) < String(s)) return s + '（尚未产生数据）';
+    if (!e) return s + ' 起';
+    return s + ' ~ ' + e;
+  };
+
+  /* 数据集里的最新日期：作为「近 N 天」的基准，避免用打开页面的当天导致窗口落空 */
+  S.dataDate = function () {
+    var mx = '';
+    S.tasks.forEach(function (t) {
+      if (t.e && String(t.e) > mx) mx = t.e;
+      if (t.s && String(t.s) > mx) mx = t.s;
+    });
+    return mx || (S.meta && S.meta.updated) || '';
+  };
+
+  S.addDays = function (iso, n) {
+    if (!iso) return '';
+    var d = new Date(String(iso).slice(0, 10) + 'T00:00:00');
+    if (isNaN(d.getTime())) return '';
+    d.setDate(d.getDate() + n);
+    var p = function (x) { return (x < 10 ? '0' : '') + x; };
+    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
+  };
+
+  S.presetRange = function (k) {
+    var base = S.dataDate();
+    if (k === 'all') return { p: 'all', f: '', t: '' };
+    if (k === 'month') {
+      var m = base ? base.slice(0, 7) : '';
+      return { p: 'month', f: m ? m + '-01' : '', t: base };
+    }
+    var n = parseInt(k, 10) || 30;
+    return { p: k, f: S.addDays(base, -(n - 1)), t: base };
+  };
+
+  S.dateLabel = function (v) {
+    if (!v || v.p === 'all' || (!v.f && !v.t)) return '全部时间';
+    if (v.p === '7' || v.p === '30' || v.p === '90') return '近 ' + v.p + ' 天';
+    if (v.p === 'month') return '本月';
+    if (v.f && v.t && v.f === v.t) return v.f.slice(5) + ' 当天';
+    if (v.f && v.t) return v.f.slice(5) + ' ~ ' + v.t.slice(5);
+    if (v.f) return v.f.slice(5) + ' 起';
+    return '至 ' + (v.t || '').slice(5);
+  };
+
+  S.dateActive = function (v) { return !!(v && (v.f || v.t)); };
+
+  /* ================= 可搜索筛选器 =================
+     items: [{k, t:'select'|'multi'|'date', icon, value, options:[{v,l,s}], all, ph, width}]
+     用法: var f = S.filters(items); box.innerHTML = f.html; f.bind(root, cb);
+     选择/关闭时回调 cb(key, value, item) */
+  var PRESETS = [['all', '全部时间'], ['7', '近 7 天'], ['30', '近 30 天'], ['90', '近 90 天'], ['month', '本月']];
+  var OPEN = null;
+
+  function cloneVal(v) { return Array.isArray(v) ? v.slice() : v; }
+
+  function sameV(a, b) { return String(a) === String(b); }
+
+  function labelOf(it, val) {
+    var opts = it.options || [];
+    if (it.t === 'multi') {
+      if (!val || !val.length) return it.all || '全部';
+      if (val.length === 1) {
+        var one = opts.filter(function (o) { return sameV(o.v, val[0]); })[0];
+        return one ? one.l : String(val[0]);
+      }
+      return val.length + ' 项已选';
+    }
+    if (val === '' || val == null) return it.all || '全部';
+    var hit = opts.filter(function (o) { return sameV(o.v, val); })[0];
+    return hit ? hit.l : String(val);
+  }
+
+  function pickHtml(it) {
+    var multi = it.t === 'multi';
+    var val = it.value;
+    var opts = (it.options || []).map(function (o) {
+      var on = multi
+        ? (val || []).some(function (x) { return sameV(x, o.v); })
+        : sameV(val, o.v);
+      return '<button type="button" class="pk-opt' + (on ? ' on' : '') + '" data-v="' + S.esc(o.v) + '">' +
+        (multi ? '<i class="pk-chk"></i>' : '') +
+        '<span class="pk-ol">' + S.esc(o.l) + '</span>' +
+        (o.s ? '<em>' + S.esc(o.s) + '</em>' : '') + '</button>';
+    }).join('');
+    return '<div class="field pk" data-k="' + it.k + '">' +
+      (it.icon ? '<span class="ico">' + S.icon(it.icon, 14) + '</span>' : '') +
+      '<button type="button" class="pk-trig"' + (it.width ? ' style="min-width:' + it.width + 'px"' : '') + '>' +
+      '<span class="pk-lbl">' + S.esc(labelOf(it, val)) + '</span><span class="pk-caret">▾</span></button>' +
+      '<div class="pk-pop" hidden>' +
+      '<div class="pk-head"><input class="pk-q" type="search" autocomplete="off" placeholder="' +
+      S.esc(it.ph || '搜索…') + '"></div>' +
+      '<div class="pk-list">' + opts + '</div>' +
+      '</div></div>';
+  }
+
+  function dateHtml(it) {
+    var v = it.value || { p: 'all' };
+    return '<div class="field datef" data-k="' + it.k + '">' +
+      '<span class="ico">' + S.icon('cal', 14) + '</span>' +
+      '<button type="button" class="pk-trig"><span class="pk-lbl">' + S.esc(S.dateLabel(v)) +
+      '</span><span class="pk-caret">▾</span></button>' +
+      '<div class="pk-pop pk-pop-date" hidden>' +
+      '<div class="pk-presets">' + PRESETS.map(function (p) {
+        return '<button type="button" class="pk-p' + (v.p === p[0] ? ' on' : '') + '" data-p="' + p[0] + '">' + p[1] + '</button>';
+      }).join('') + '</div>' +
+      '<div class="pk-dates"><input type="date" class="pk-f" value="' + (v.f || '') + '" max="' + S.dataDate() + '">' +
+      '<span>~</span><input type="date" class="pk-t" value="' + (v.t || '') + '" max="' + S.dataDate() + '"></div>' +
+      '<div class="pk-tip">按项目监测窗口与所选区间是否有交集筛选；数据基准日 ' + S.dataDate() + '</div>' +
+      '<div class="pk-foot"><button type="button" class="btn sm ghost pk-all">全部时间</button>' +
+      '<button type="button" class="btn sm primary pk-apply">应用</button></div>' +
+      '</div></div>';
+  }
+
+  document.addEventListener('click', function () {
+    if (OPEN && OPEN.close) OPEN.close(false);
+  });
+
+  S.filters = function (items, opts) {
+    opts = opts || {};
+    var html = items.map(function (it) {
+      return it.t === 'date' ? dateHtml(it) : pickHtml(it);
+    }).join('');
+
+    return {
+      html: opts.bare ? html
+        : '<div class="filterbar"' + (opts.id ? ' id="' + opts.id + '"' : '') + '>' +
+          (opts.pre || '') + html + (opts.post || '') + '</div>',
+      bind: function (root, cb) {
+        items.forEach(function (it) {
+          var node = root.querySelector('.pk[data-k="' + it.k + '"], .datef[data-k="' + it.k + '"]');
+          if (!node) return;
+          var trig = node.querySelector('.pk-trig');
+          var pop = node.querySelector('.pk-pop');
+          var lbl = node.querySelector('.pk-lbl');
+          var opened = false;
+          var val = cloneVal(it.value);
+          var api = { close: close };
+
+          function close(apply) {
+            if (!opened) return;
+            opened = false;
+            pop.hidden = true;
+            if (OPEN === api) OPEN = null;
+            if (apply) {
+              cb(it.k, val, it);
+            } else {
+              val = cloneVal(it.value);
+              lbl.innerHTML = S.esc(it.t === 'date' ? S.dateLabel(it.value) : labelOf(it, it.value));
+            }
+          }
+
+          trig.onclick = function (e) {
+            e.stopPropagation();
+            if (opened) { close(true); return; }
+            if (OPEN) OPEN.close(false);
+            OPEN = api;
+            opened = true;
+            pop.hidden = false;
+            var q = pop.querySelector('.pk-q');
+            if (q) { q.value = ''; flt(''); q.focus(); }
+          };
+          pop.onclick = function (e) { e.stopPropagation(); };
+
+          /* --- 选择型 --- */
+          var qEl = pop.querySelector('.pk-q');
+          function flt(q) {
+            q = (q || '').toLowerCase();
+            var n = 0;
+            pop.querySelectorAll('.pk-opt').forEach(function (b) {
+              var ok = !q || (b.textContent || '').toLowerCase().indexOf(q) >= 0;
+              b.hidden = !ok;
+              if (ok) n++;
+            });
+            var emp = pop.querySelector('.pk-empty');
+            if (!n && !emp) pop.querySelector('.pk-list').insertAdjacentHTML('beforeend',
+              '<div class="pk-empty">没有匹配项</div>');
+            if (n && emp) emp.remove();
+          }
+          if (qEl) qEl.oninput = function () { flt(qEl.value); };
+
+          if (it.t === 'select' || it.t === 'multi') {
+            pop.querySelectorAll('.pk-opt').forEach(function (b) {
+              b.onclick = function () {
+                var o = (it.options || []).filter(function (x) { return sameV(x.v, b.dataset.v); })[0] ||
+                  { v: b.dataset.v, l: b.dataset.v };
+                if (it.t === 'multi') {
+                  var arr = (val || []).slice();
+                  var i = -1;
+                  for (var j = 0; j < arr.length; j++) if (sameV(arr[j], o.v)) i = j;
+                  if (i >= 0) arr.splice(i, 1); else arr.push(o.v);
+                  val = arr;
+                  b.classList.toggle('on');
+                  lbl.innerHTML = S.esc(labelOf(it, val));
+                } else {
+                  val = o.v;
+                  lbl.innerHTML = S.esc(labelOf(it, val));
+                  close(true);
+                }
+              };
+            });
+            if (it.t === 'multi') {
+              var foot = document.createElement('div');
+              foot.className = 'pk-foot';
+              foot.innerHTML = '<button type="button" class="btn sm ghost pk-clr">清空</button>' +
+                '<button type="button" class="btn sm primary pk-done">完成</button>';
+              pop.appendChild(foot);
+              foot.querySelector('.pk-clr').onclick = function () {
+                val = [];
+                pop.querySelectorAll('.pk-opt').forEach(function (b) { b.classList.remove('on'); });
+                lbl.innerHTML = S.esc(labelOf(it, val));
+              };
+              foot.querySelector('.pk-done').onclick = function () { close(true); };
+            }
+            return;
+          }
+
+          /* --- 日期型 --- */
+          var fEl = pop.querySelector('.pk-f');
+          var tEl = pop.querySelector('.pk-t');
+          pop.querySelectorAll('.pk-p').forEach(function (b) {
+            b.onclick = function () {
+              val = S.presetRange(b.dataset.p);
+              if (fEl) fEl.value = val.f || '';
+              if (tEl) tEl.value = val.t || '';
+              lbl.innerHTML = S.esc(S.dateLabel(val));
+              close(true);
+            };
+          });
+          function readInputs() {
+            var f = fEl ? fEl.value : '';
+            var t = tEl ? tEl.value : '';
+            if (f && t && t < f) { var tmp = f; f = t; t = tmp; }
+            val = { p: f || t ? 'custom' : 'all', f: f, t: t };
+            lbl.innerHTML = S.esc(S.dateLabel(val));
+          }
+          if (fEl) fEl.onchange = readInputs;
+          if (tEl) tEl.onchange = readInputs;
+          pop.querySelector('.pk-apply').onclick = function () { readInputs(); close(true); };
+          pop.querySelector('.pk-all').onclick = function () {
+            val = { p: 'all', f: '', t: '' };
+            if (fEl) fEl.value = '';
+            if (tEl) tEl.value = '';
+            lbl.innerHTML = '全部时间';
+            close(true);
+          };
+        });
+      }
+    };
+  };
+
+  /* 单品牌/项目选择器：把长下拉换成可搜索浮层 */
+  S.oneFilter = function (o, onChange) {
+    var f = S.filters([{
+      k: 'task', t: 'select', icon: o.icon || 'eye', value: o.value || '',
+      all: o.all || '全部', ph: o.ph || '搜索…', options: o.options || [], width: o.width || 190
+    }], { bare: true });
+    return {
+      html: f.html,
+      bind: function (root) { f.bind(root, function (k, v) { onChange(v); }); }
+    };
   };
 
   window.S = S;
