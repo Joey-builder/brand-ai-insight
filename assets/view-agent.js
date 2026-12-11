@@ -206,12 +206,26 @@
     }).then(function (r) { clearTimeout(to); return r; }).catch(function (e) {
       clearTimeout(to);
       if (e && e.name === 'AbortError') throw errOf('timeout', '调用超时，可重试');
-      if (e && e.message === 'Failed to fetch') throw errOf('proxy', '连不上代理 ' + base + '，确认已运行 node server/index.js');
+      if (e && e.message === 'Failed to fetch') throw errOf(mixedWith(base) ? 'mixed' : 'proxy', proxyFailMsg(base));
       throw e;
     });
   }
 
   function errOf(kind, msg) { var e = new Error(msg); e.kind = kind; return e; }
+
+  /* HTTPS 页面请求 http://127.0.0.1 会被浏览器当「混合内容」拦掉，fetch 只给 Failed to fetch。
+     实测线上站（github.io，https）连本机代理必失败，但本地 http 页面开就正常，
+     所以这里必须把原因说清，不能让用户去查 node 进程。 */
+  function mixedWith(base) {
+    return location.protocol === 'https:' && /^http:\/\//i.test(String(base || ''));
+  }
+  function proxyFailMsg(base) {
+    if (mixedWith(base)) {
+      return '当前页面是 HTTPS（' + location.origin + '），浏览器禁止它请求 ' + base + '（混合内容拦截），' +
+        '代理本身其实是好的。请改用 http://127.0.0.1:8787 打开页面再分析，或把代理放到同源 HTTPS 后面。';
+    }
+    return '连不上代理 ' + base + '，确认已运行 node server/index.js，且端口一致。';
+  }
 
   /* 本地桩：只用于界面自测，界面上会明确标注「未调用模型」 */
   function stubLLM(messages, opt) {
@@ -514,7 +528,7 @@
         });
       })
       .catch(function (e) {
-        if (e && e.message === 'Failed to fetch') throw errOf('proxy', '连不上代理 ' + base + '，确认已运行 node server/index.js');
+        if (e && e.message === 'Failed to fetch') throw errOf(mixedWith(base) ? 'mixed' : 'proxy', proxyFailMsg(base));
         throw e;
       });
   }
@@ -527,7 +541,8 @@
     return '<div class="notice ag-first"><b>这台浏览器还没有可用的模型</b>' +
       '<p>点「开始分析」仍然会取数并生成证据链，但报告正文需要模型输出。两种接法：' +
       '① 设置里填 API Key + API 地址（直连任意公网 OpenAI 兼容网关，只存在本机 localStorage，不开代理也能出报告）；' +
-      '② 本机跑 <code>node server/index.js</code>，设置里把代理填成 <code>http://127.0.0.1:8787</code>（顺带拿到实时取数，Key 留在服务端）。域名解析到内网 IP 的网关（10. / 172. / 192.168. 开头）浏览器会禁止公网页面直连，只能走 ②。</p>' +
+      '② 本机跑 <code>node server/index.js</code>，设置里把代理填成 <code>http://127.0.0.1:8787</code>（顺带拿到实时取数，Key 留在服务端）。域名解析到内网 IP 的网关（10. / 172. / 192.168. 开头）浏览器会禁止公网页面直连，只能走 ②。' +
+      (location.protocol === 'https:' ? '注意：当前是 HTTPS 页面，浏览器不允许它请求 http://127.0.0.1（混合内容），走 ② 请直接打开 <code>http://127.0.0.1:8787/#/agent</code>。' : '') + '</p>' +
       '<div class="ag-err-actions"><button class="btn sm" id="agfirstset">去设置</button></div></div>';
   }
 
@@ -644,12 +659,22 @@
   /* 取数失败：按约定不自动降级，给出明确按钮 */
   function paintCollectError(e, taskId) {
     var box = $('agout');
-    box.innerHTML = '<div class="card ag-err"><div class="card-head"><div><h3>实时取数失败</h3>' +
+    var mixed = e && e.kind === 'mixed';
+    box.innerHTML = '<div class="card ag-err"><div class="card-head"><div><h3>' +
+      (mixed ? '页面是 HTTPS，连不上本机 HTTP 代理' : '实时取数失败') + '</h3>' +
       '<p>' + esc(e.message) + '</p></div></div>' +
       '<div class="ag-err-actions">' +
+      (mixed ? '<button class="btn primary" id="aglocal">打开本地页面</button>' : '') +
       '<button class="btn" id="agretry">重试</button>' +
-      '<button class="btn primary" id="agsnap">改用站内快照继续</button>' +
+      '<button class="btn' + (mixed ? '' : ' primary') + '" id="agsnap">改用站内快照继续</button>' +
       '</div><p class="ag-tip">站内快照采集于 2026-12-11，报告会标注为非实时数据。</p></div>';
+    if (mixed) {
+      $('aglocal').onclick = function () {
+        var base = String(cfg().proxy || 'http://127.0.0.1:8787').replace(/\/$/, '');
+        var q = ST.parsed && ST.parsed.raw ? ST.parsed.raw : '';
+        location.href = base + '/#/agent' + (q ? '?q=' + encodeURIComponent(q) : '');
+      };
+    }
     $('agretry').onclick = function () { run({ taskId: taskId }); };
     $('agsnap').onclick = function () {
       saveCfg({ mode: 'snapshot' });
@@ -686,6 +711,7 @@
       json: { t: '返回格式异常', d: '模型没有按 JSON 输出。原文已保留，可展开查看后重试。', act: '重试' },
       truncated: { t: '输出被截断', d: '模型的思考过程也计入 max_tokens，这次没写完。重试一次通常能过；仍失败可在设置里换 deepseek-chat 这类非推理模型。', act: '重试' },
       proxy: { t: '连不上代理', d: ST.err, act: '去设置' },
+      mixed: { t: '页面是 HTTPS，连不上本机 HTTP 代理', d: ST.err, act: '打开本地页面' },
       net: { t: '连不上模型接口', d: ST.err, act: '去设置' },
       collect: { t: '取数失败', d: ST.err, act: '重试' },
       nodata: { t: '该项目没有可用数据', d: ST.err, act: '重新输入' },
@@ -704,6 +730,13 @@
     if (b) b.onclick = function () {
       if (k.act === '去设置') return openSettings();
       if (k.act === '重新输入') return reset();
+      if (k.act === '打开本地页面') {
+        /* 换成 http://127.0.0.1:8787 打开（保留当前查询文本，落地就能直接跑） */
+        var base = String(cfg().proxy || 'http://127.0.0.1:8787').replace(/\/$/, '');
+        var q = ST.parsed && ST.parsed.raw ? ST.parsed.raw : '';
+        location.href = base + '/#/agent' + (q ? '?q=' + encodeURIComponent(q) : '');
+        return;
+      }
       run({ text: ST.parsed ? ST.parsed.raw : $('agq').value, taskId: ST.parsed ? null : ST.taskId });
     };
     var rb = $('agraw');
@@ -956,7 +989,9 @@
           (j.base ? '（' + esc(j.base) + '）' : '') + '，Key ' + (j.hasKey ? '已配置' : '未配置') +
           '，及木登录 ' + (j.login ? '正常' : '需检查');
       }).catch(function () {
-        $('agtestout').textContent = '连不上代理：确认已运行 node server/index.js，且端口一致。';
+        $('agtestout').textContent = mixedWith(base)
+          ? '当前页面是 HTTPS，浏览器禁止请求 ' + base + '（混合内容拦截）；代理本身可能正常，请用 http://127.0.0.1:8787 打开页面。'
+          : '连不上代理：确认已运行 node server/index.js，且端口一致。';
       });
     };
     $('agsave').onclick = function () {
