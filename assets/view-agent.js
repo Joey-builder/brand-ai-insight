@@ -169,6 +169,14 @@
     }).catch(function (e) {
       clearTimeout(to);
       if (e && e.name === 'AbortError') throw errOf('timeout', '调用超时（' + Math.round((opt.timeout || 240000) / 1000) + 's），可重试');
+      /* fetch 在网络层被掐只会抛 TypeError: Failed to fetch，浏览器不给原因，
+         这里按最常见三种情况给可执行的话，而不是把原文丢给用户 */
+      if (e && /Failed to fetch|NetworkError|Load failed/i.test(e.message || '')) {
+        var host = url.replace(/^https?:\/\//, '').split('/')[0];
+        throw errOf('net', '连不上 ' + host + '。常见原因：① 该网关不允许浏览器直连（响应缺 Access-Control-Allow-Origin）；' +
+          '② 这个域名解析到内网地址（10./172./192.168. 开头），浏览器禁止公网页面访问内网，只能走本机代理；' +
+          '③ 本机网络或 VPN 断了。');
+      }
       throw e;
     });
   }
@@ -505,8 +513,8 @@
     if (c.key || c.proxy || c.stub) return '';
     return '<div class="notice ag-first"><b>这台浏览器还没有可用的模型</b>' +
       '<p>点「开始分析」仍然会取数并生成证据链，但报告正文需要模型输出。两种接法：' +
-      '① 设置里填 API Key + API 地址（直连任意 OpenAI 兼容网关，只存在本机 localStorage，不开代理也能出报告）；' +
-      '② 本机跑 <code>node server/index.js</code>，设置里把代理填成 <code>http://127.0.0.1:8787</code>（顺带拿到实时取数，Key 留在服务端）。</p>' +
+      '① 设置里填 API Key + API 地址（直连任意公网 OpenAI 兼容网关，只存在本机 localStorage，不开代理也能出报告）；' +
+      '② 本机跑 <code>node server/index.js</code>，设置里把代理填成 <code>http://127.0.0.1:8787</code>（顺带拿到实时取数，Key 留在服务端）。域名解析到内网 IP 的网关（10. / 172. / 192.168. 开头）浏览器会禁止公网页面直连，只能走 ②。</p>' +
       '<div class="ag-err-actions"><button class="btn sm" id="agfirstset">去设置</button></div></div>';
   }
 
@@ -665,6 +673,7 @@
       json: { t: '返回格式异常', d: '模型没有按 JSON 输出。原文已保留，可展开查看后重试。', act: '重试' },
       truncated: { t: '输出被截断', d: '模型的思考过程也计入 max_tokens，这次没写完。重试一次通常能过；仍失败可在设置里换 deepseek-chat 这类非推理模型。', act: '重试' },
       proxy: { t: '连不上代理', d: ST.err, act: '去设置' },
+      net: { t: '连不上模型接口', d: ST.err, act: '去设置' },
       collect: { t: '取数失败', d: ST.err, act: '重试' },
       nodata: { t: '该项目没有可用数据', d: ST.err, act: '重新输入' },
       nobrand: { t: '没识别到品牌', d: ST.err, act: '重新输入' },
@@ -894,7 +903,7 @@
 
       '<label>API 地址（纯前端直连时用，留空走官方 api.deepseek.com）</label>' +
       '<input id="agbase" class="ag-in" value="' + esc(c.base) + '" placeholder="https://api.in.zhihu.com/v1">' +
-      '<p class="ag-tip">OpenAI 兼容网关都行：地址已带 <code>/v1</code> 就不再重复拼。换网关时 Key 与模型名要跟着换。</p>' +
+      '<p class="ag-tip">OpenAI 兼容网关都行：地址已带 <code>/v1</code> 就不再重复拼，换网关时 Key 与模型名要跟着换。域名解析到内网 IP（10. / 172. / 192.168. 开头）的网关，浏览器会禁止公网页面直连，请改用下面的代理地址（本机跑 <code>node server/index.js</code>）。</p>' +
 
       '<label>API Key（纯前端直连时用）</label>' +
       '<input id="agkey" class="ag-in" type="password" value="' + esc(c.key) + '" placeholder="sk-...">' +

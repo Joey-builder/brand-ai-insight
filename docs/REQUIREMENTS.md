@@ -688,15 +688,25 @@ POST /insights/citationRate / citationPlatformLevel / citation-top-content
 
 还有一处不是坑但值得记：报告顶部原先永远显示 `—`，因为模型名只在前端配置里猜；改为从 `/api/health` 取服务端**实际生效**的 `model` 回填，前端设置面板留空时也能显示真实值。
 
-### 8.10 纯前端也能换网关（线上站点零部署可用）
+### 8.10 纯前端也能换网关（以及一条浏览器限制）
 
-`api.in.zhihu.com` 的网关返回 `Access-Control-Allow-Origin: *`，所以「不跑代理、只填 Key」这条路也能接别的模型：设置面板多了 `API 地址`，留空走 `https://api.deepseek.com`，填了按填的拼（`/\/v\d+$/` 判断，已带 `/v1` 不重复拼）。
+`api.in.zhihu.com` 的网关返回 `Access-Control-Allow-Origin: *`，所以「不跑代理、只填 Key」这条路本来打算也能接别的模型：设置面板多了 `API 地址`，留空走 `https://api.deepseek.com`，填了按填的拼（`/\/v\d+$/` 判断，已带 `/v1` 不重复拼）。
+
+实测踩到一条浏览器策略：**该域名解析到内网 IP**（`10.19.140.91/93`），Chrome 的 Private Network Access 会拦掉「公网页面（github.io）→ 内网地址」的请求，表现是 `TypeError: Failed to fetch`，预检请求在 DevTools 里连状态码都没有，控制台也**不给** CORS 报错——很容易误判成网关挂了。同一浏览器、同一地址，从 `http://127.0.0.1:8787` 打开就 200（本地地址空间放行）。
+
+| 页面来源 | 目标 | 结果 |
+| --- | --- | --- |
+| `http://127.0.0.1:8787` | `api.in.zhihu.com`（内网） | ✅ 200，纯前端直连可出完整报告 |
+| `https://joey-builder.github.io` | `api.in.zhihu.com`（内网） | ✗ `Failed to fetch`（PNA 拦截，服务端 curl 直接 200/204，与代码无关） |
+| 任意 https 页面 | 公网网关（`api.deepseek.com` 等） | ✅ 正常 |
+
+因此文案不做承诺，只写事实：设置面板与首屏说明都注明「解析到内网 IP 的网关只能走本机代理」；`directLLM` 把 `Failed to fetch` 翻译成三种可执行原因（CORS / 内网地址 / 断网），不再把浏览器原文丢给用户。
 
 两条路的能力差异写在报告头部，不用用户猜：
 
 | | 纯前端直连 | 本机代理 |
 | --- | --- | --- |
-| 报告正文 | ✅ 任意 OpenAI 兼容网关 | ✅ Key 留服务端 |
+| 报告正文 | ✅ 公网 OpenAI 兼容网关 | ✅ 任意网关，Key 留服务端 |
 | 取数 | 站内快照（证据 45 条） | 原站实时（证据 40 条，10 个问题约 0.8s） |
 | `response_format` | 仅官方地址 + 非推理模型才带 | 默认不带（`JSON_MODE=1` 才开） |
 | 实测 | 942 海尔：快照 45 条证据 → 摘要 3082ms → 研判 9491ms → 30 处引用全部命中 | 942 海尔：实时取数 872ms → 40 条证据 → 28 处引用全部命中 |
