@@ -251,7 +251,7 @@ button { font-family: inherit; }
 .field input { width: 150px; }
 .field select { cursor: pointer; max-width: 190px; }
 .field .ico { color: #a8b3c6; display: flex; }
-.field.grow { flex: 1; }
+.field.grow { flex: 1; min-width: 186px; }
 .field.grow input { width: 100%; }
 
 /* ---------- 可搜索筛选器 ---------- */

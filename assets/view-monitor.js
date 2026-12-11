@@ -32,7 +32,7 @@
       { k: 'date', t: 'date', value: st.date }
     ], {
       pre: '<div class="field grow"><span class="ico">' + S.icon('target', 13) + '</span>' +
-        '<input id="fq" placeholder="搜索项目名称 / 品牌 / 品类" value="' + S.esc(st.q) + '"></div>',
+        '<input id="fq" placeholder="搜索项目 / 品牌 / 品类" value="' + S.esc(st.q) + '"></div>',
       post: '<button class="btn ghost" id="freset">重置筛选</button>' +
         '<span class="fb-meta" id="fcount"></span>'
     });
