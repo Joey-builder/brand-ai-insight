@@ -27,7 +27,7 @@
     /* 如果页面本身就是本地代理托管的（node server/index.js 会在 8787 同时托管前端），
        默认就把代理指向当前源，本地开箱即用；线上静态页则留空，走站内快照。 */
     var local = /^(127\.0\.0\.1|localhost|\[::1\])$/.test(location.hostname) ? location.origin : '';
-    var d = { mode: 'auto', proxy: local, model: 'deepseek-reasoner', key: '', stub: false };
+    var d = { mode: 'auto', proxy: local, model: '', key: '', stub: false };
     try {
       var s = JSON.parse(localStorage.getItem(CFG_KEY) || '{}');
       for (var k in s) if (s[k] !== undefined) d[k] = s[k];
@@ -101,10 +101,10 @@
   function readStream(res, onDelta) {
     var reader = res.body.getReader();
     var dec = new TextDecoder();
-    var buf = '', out = '', reason = '';
+    var buf = '', out = '', reason = '', finish = '';
     function pump() {
       return reader.read().then(function (r) {
-        if (r.done) return { content: out, reasoning: reason };
+        if (r.done) return { content: out, reasoning: reason, finish: finish };
         buf += dec.decode(r.value, { stream: true });
         var parts = buf.split('\n\n');
         buf = parts.pop();
@@ -117,7 +117,9 @@
             var j = null;
             try { j = JSON.parse(data); } catch (e) { return; }
             if (j.error) throw new Error(j.error.message || JSON.stringify(j.error));
-            var d = j.choices && j.choices[0] && (j.choices[0].delta || j.choices[0].message);
+            var ch = j.choices && j.choices[0];
+            if (ch && ch.finish_reason) finish = ch.finish_reason;
+            var d = ch && (ch.delta || ch.message);
             if (!d) return;
             if (d.reasoning_content) { reason += d.reasoning_content; onDelta({ reasoning: d.reasoning_content }); }
             if (d.content) { out += d.content; onDelta({ delta: d.content }); }
@@ -167,7 +169,8 @@
     return fetch(base + '/api/analyze', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: c.model, messages: messages, json: !!opt.json, maxTokens: opt.maxTokens || 4096 }),
+      /* 代理模式默认不指定模型，由服务端 .env 的 MODEL 决定（网关可用模型各不相同） */
+      body: JSON.stringify({ model: c.model || '', messages: messages, json: !!opt.json, maxTokens: opt.maxTokens || 4096 }),
       signal: ac.signal
     }).then(function (r) {
       if (!r.ok) return r.text().then(function (t) {
@@ -258,11 +261,13 @@
     var findings = E.findings || ST.findings || [];
     var sys = '你是资深品牌策略分析师。你要基于「证据清单」和「摘要」写一份中文品牌分析报告，输出严格 JSON。\n' +
       '硬性规则：\n' +
-      '1) 任何数字都必须来自证据清单，逐字使用，不得自行计算新数字、不得四舍五入到清单外的值；证据不足就写「数据不足」，不要编。\n' +
+      '1) 任何数字都必须来自证据清单，逐字使用，不得自行计算新数字、不得四舍五入到清单外的值；' +
+      '证据里是 51.2% 就写 51.2%，不要写成 50% 或「近一半」；证据不足就写「数据不足」，不要编。\n' +
       '2) risks、causes 的每一条都必须在 evidence 里给出至少 1 个证据编号。\n' +
       '3) 规则引擎已判定的异常（ruleFindings）必须全部出现在 risks 中，可以补充解释但不能遗漏、不能改写其数值。\n' +
       '4) 结论要落到「可见度/排名/平台差异/问题结构/信源结构/竞品」这些可核查的维度上，避免空话。\n' +
-      '5) 只输出 JSON。';
+      '5) 只输出 JSON，不要写任何解释、不要加代码块标记。\n' +
+      '6) 简洁优先：每条说明控制在一句话内，避免把证据原样复述成长段。';
     var user = [
       '## 证据清单', factLines(E),
       '\n## 摘要（上一步）', JSON.stringify(digest || {}, null, 1),
@@ -390,10 +395,13 @@
     chain = chain.then(function (E) {
       ST.phase = 'summarizing';
       begin('digest', '模型摘要');
-      return llm(stage1Messages(E), { json: true, maxTokens: 1800, onDelta: function () {} })
+      return llm(stage1Messages(E), { json: true, maxTokens: 8000, onDelta: function () {} })
         .then(function (r) {
           var j = parseJSON(r.content);
-          if (!j) throw errOf('json', '摘要阶段返回的不是合法 JSON');
+          if (!j) {
+            if (r.finish === 'length') throw errOf('truncated', '摘要阶段输出被截断（达到 max_tokens 上限）');
+            throw errOf('json', '摘要阶段返回的不是合法 JSON');
+          }
           ST.digest = j;
           end('digest', 'done', (j.notable || []).length + ' 条要点');
           return { E: E, digest: j };
@@ -410,7 +418,7 @@
       begin('analyze', '模型研判');
       var buf = 0;
       return llm(stage2Messages(ctx.E, ctx.digest), {
-        json: true, maxTokens: 4096,
+        json: true, maxTokens: 14000,
         onDelta: function (d) {
           if (d.delta) { buf += d.delta.length; var p = $('agstream'); if (p) p.textContent = '已生成 ' + buf + ' 字'; }
           if (d.reasoning) { var r = $('agthink'); if (r) { r.hidden = false; r.textContent = (r.textContent + d.reasoning).slice(-1200); } }
@@ -419,6 +427,10 @@
         var j = parseJSON(r.content);
         if (!j) {
           ST.raw = r.content;
+          /* 推理模型的思考 token 也算 max_tokens，很容易把 JSON 写到一半被截断 */
+          if (r.finish === 'length') {
+            throw errOf('truncated', '模型输出在 ' + (r.content || '').length + ' 字处被截断（达到 max_tokens 上限，思考过程也占额度）');
+          }
           throw errOf('json', '分析阶段返回的不是合法 JSON（已保留原文，可展开查看）');
         }
         ST.report = j;
@@ -528,6 +540,13 @@
       run({ text: q });
     };
     $('agq').onkeydown = function (e) { if (e.key === 'Enter') $('aggo').click(); };
+    /* 报告顶部要显示真实在跑的模型：代理模式下由服务端 .env 决定，问一次健康检查 */
+    if (cfg().proxy && !cfg().model && !ST.hmodel) {
+      fetch(String(cfg().proxy).replace(/\/$/, '') + '/api/health')
+        .then(function (r) { return r.json(); })
+        .then(function (j) { if (j && j.model) { ST.hmodel = j.model; var el = $('agmodelname'); if (el) el.textContent = j.model; } })
+        .catch(function () {});
+    }
     $('agreset').onclick = function () { reset(); $('agq').value = ''; renderChips(null); };
     $('agset').onclick = openSettings;
     var fs = $('agfirstset'); if (fs) fs.onclick = openSettings;
@@ -631,6 +650,7 @@
       quota: { t: '额度不足', d: 'DeepSeek 账户余额不足。', act: '去设置' },
       timeout: { t: '调用超时', d: '推理模型耗时较长，可重试或改用 deepseek-chat。', act: '重试' },
       json: { t: '返回格式异常', d: '模型没有按 JSON 输出。原文已保留，可展开查看后重试。', act: '重试' },
+      truncated: { t: '输出被截断', d: '模型的思考过程也计入 max_tokens，这次没写完。重试一次通常能过；仍失败可在设置里换 deepseek-chat 这类非推理模型。', act: '重试' },
       proxy: { t: '连不上代理', d: ST.err, act: '去设置' },
       collect: { t: '取数失败', d: ST.err, act: '重试' },
       nodata: { t: '该项目没有可用数据', d: ST.err, act: '重新输入' },
@@ -688,7 +708,7 @@
       '<span class="tag grey">' + esc(m.cat) + '</span>' + srcBadge + '</div>' +
       '<div class="ag-meta-sub">监测窗口 ' + esc(m.window || '—') + ' ｜ 输出时间长度 ' + esc(winLabel) +
       (E.win ? '（' + E.win.f + ' ~ ' + E.win.t + '）' : '') +
-      ' ｜ 模型 ' + esc(cfg().stub ? '本地桩' : (cfg().model || '—')) + ' ｜ 生成于 ' + md() + '</div>' +
+      ' ｜ 模型 <span id="agmodelname">' + esc(cfg().stub ? '本地桩' : (cfg().model || ST.hmodel || '—')) + '</span> ｜ 生成于 ' + md() + '</div>' +
       '<div class="ag-meta-actions"><button class="btn sm" id="agexp">导出 Markdown</button>' +
       '<button class="btn sm" id="agprint">打印 / PDF</button>' +
       '<button class="btn sm ghost" id="agev">证据表（' + E.facts.length + '）</button></div></div>';
@@ -859,13 +879,17 @@
       '<label>代理地址</label>' +
       '<input id="agproxy" class="ag-in" value="' + esc(c.proxy) + '" placeholder="http://127.0.0.1:8787">' +
 
-      '<label>DeepSeek API Key（纯前端模式）</label>' +
+      '<label>DeepSeek API Key（纯前端直连时用）</label>' +
       '<input id="agkey" class="ag-in" type="password" value="' + esc(c.key) + '" placeholder="sk-...">' +
       '<p class="ag-tip">只存在本机 localStorage，不会写入仓库；代理模式下 Key 放服务端 .env，这里留空。</p>' +
 
-      '<label>模型</label>' +
-      '<div class="seg" id="agmodel"><button data-v="deepseek-reasoner" class="' + (c.model === 'deepseek-reasoner' ? 'on' : '') + '">deepseek-reasoner</button>' +
-      '<button data-v="deepseek-chat" class="' + (c.model === 'deepseek-chat' ? 'on' : '') + '">deepseek-chat</button></div>' +
+      '<label>模型（代理模式留空则用服务端 MODEL）</label>' +
+      '<input id="agmodel" class="ag-in" list="agmodellist" value="' + esc(c.model) + '" placeholder="deepseek-chat">' +
+      '<datalist id="agmodellist">' +
+      '<option value="deepseek-chat"></option><option value="deepseek-reasoner"></option>' +
+      '<option value="deepseek-flash"></option><option value="gpt-6-luna"></option>' +
+      '<option value="qwen-3p8-flash"></option><option value="hy4-flash"></option>' +
+      '</datalist>' +
 
       '<label class="ag-check"><input type="checkbox" id="agstub"' + (c.stub ? ' checked' : '') + '> 本地桩（仅调试界面，不调用模型）</label>' +
       '</div>' +
@@ -873,18 +897,11 @@
       '<button class="btn primary" id="agsave">保存</button></div>' +
       '<div id="agtestout" class="ag-tip"></div>');
 
-    var mode = c.mode, model = c.model;
+    var mode = c.mode;
     document.querySelectorAll('#agmode button').forEach(function (b) {
       b.onclick = function () {
         mode = b.dataset.m;
         document.querySelectorAll('#agmode button').forEach(function (x) { x.classList.remove('on'); });
-        b.classList.add('on');
-      };
-    });
-    document.querySelectorAll('#agmodel button').forEach(function (b) {
-      b.onclick = function () {
-        model = b.dataset.v;
-        document.querySelectorAll('#agmodel button').forEach(function (x) { x.classList.remove('on'); });
         b.classList.add('on');
       };
     });
@@ -893,7 +910,8 @@
       $('agtestout').textContent = '正在连接 ' + base + ' …';
       fetch(base + '/api/health').then(function (r) { return r.json(); }).then(function (j) {
         $('agtestout').innerHTML = '代理可用：模式 ' + esc(j.mode || '—') + '，模型 ' + esc(j.model || '—') +
-          '，Key ' + (j.hasKey ? '已配置' : '未配置') + '，及木登录 ' + (j.login ? '正常' : '需检查');
+          (j.base ? '（' + esc(j.base) + '）' : '') + '，Key ' + (j.hasKey ? '已配置' : '未配置') +
+          '，及木登录 ' + (j.login ? '正常' : '需检查');
       }).catch(function () {
         $('agtestout').textContent = '连不上代理：确认已运行 node server/index.js，且端口一致。';
       });
@@ -903,7 +921,7 @@
         mode: mode,
         proxy: $('agproxy').value.trim(),
         key: $('agkey').value.trim(),
-        model: model,
+        model: $('agmodel').value.trim(),
         stub: $('agstub').checked
       });
       App.toast('已保存');

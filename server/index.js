@@ -18,7 +18,10 @@ Object.keys(ENV).forEach(function (k) { if (process.env[k] === undefined) proces
 
 const PORT = +(process.env.PORT || 8787);
 const HOST = process.env.HOST || '127.0.0.1';
-const MODEL = process.env.MODEL || 'deepseek-reasoner';
+const MODEL = process.env.MODEL || 'deepseek-chat';
+/* 兼容任意 OpenAI 协议网关：官方是 https://api.deepseek.com，内网/代理网关填自己的 /v1 前缀 */
+const BASE_URL = (process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com').replace(/\/+$/, '');
+const CHAT_URL = /\/v\d+$/.test(BASE_URL) ? BASE_URL + '/chat/completions' : BASE_URL + '/v1/chat/completions';
 const API_KEY = process.env.DEEPSEEK_API_KEY || '';
 const SERVE_APP = process.env.SERVE_APP !== '0';
 /* 仓库内时 server/ 与 index.html 同级；单独放在仓库外时退回 ../app */
@@ -84,7 +87,8 @@ function localOnly(req) {
 async function analyze(req, res) {
   let body;
   try { body = await readBody(req); } catch (e) { return json(res, 400, { ok: false, error: e.message }); }
-  const model = body.model || MODEL;
+  const wanted = String(body.model || '').trim();
+  const model = wanted || MODEL;
   const messages = body.messages;
   if (!Array.isArray(messages) || !messages.length) return json(res, 400, { ok: false, error: 'messages 不能为空' });
   if (!API_KEY) {
@@ -95,17 +99,21 @@ async function analyze(req, res) {
   }
 
   const payload = { model: model, messages: messages, stream: true, max_tokens: body.maxTokens || 4096 };
-  if (body.json && model !== 'deepseek-reasoner') payload.response_format = { type: 'json_object' };
+  /* 部分网关/模型不接受 response_format（会直接 400），默认不传，
+   * 靠提示词约束 + 前端 parseJSON 容错；需要强约束时用 JSON_MODE=1 打开。 */
+  if (body.json && process.env.JSON_MODE === '1' && !/reasoner/i.test(model)) {
+    payload.response_format = { type: 'json_object' };
+  }
 
   let up;
   try {
-    up = await fetch('https://api.deepseek.com/chat/completions', {
+    up = await fetch(CHAT_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + API_KEY },
       body: JSON.stringify(payload)
     });
   } catch (e) {
-    return json(res, 502, { ok: false, code: 'UPSTREAM', error: '连不上 DeepSeek：' + e.message });
+    return json(res, 502, { ok: false, code: 'UPSTREAM', error: '连不上模型网关 ' + CHAT_URL + '：' + e.message });
   }
 
   if (!up.ok) {
@@ -190,6 +198,7 @@ const server = http.createServer(async function (req, res) {
         ok: true,
         mode: 'proxy',
         model: MODEL,
+        base: BASE_URL,
         hasKey: !!API_KEY,
         login: st.login,
         user: st.uid,

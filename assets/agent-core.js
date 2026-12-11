@@ -504,7 +504,12 @@
       b.add({ label: '区间变化', value: pp(last.v - first.v) + '（' + (valid.length) + ' 个采样日）', num: Math.abs(last.v - first.v) * 100, unit: 'pp', src: srcDet, scope: winApplied ? winApplied.f + ' ~ ' + winApplied.t : scope });
       var mx2 = Math.max.apply(null, valid.map(function (p) { return p.v; }));
       var mn2 = Math.min.apply(null, valid.map(function (p) { return p.v; }));
-      b.add({ label: '区间最高 / 最低', value: pct(mx2) + ' / ' + pct(mn2), num: (mx2 - mn2) * 100, unit: 'pp', src: srcDet, scope: winApplied ? winApplied.f + ' ~ ' + winApplied.t : scope });
+      b.add({
+        label: '区间最高 / 最低', value: pct(mx2) + ' / ' + pct(mn2), num: (mx2 - mn2) * 100, unit: 'pp',
+        /* 三个数都登记：报告里引用「最高 70.00%」「最低 59.33%」时不能被当成编数 */
+        nums: [{ v: mx2 * 100, k: 'pct' }, { v: mn2 * 100, k: 'pct' }, { v: (mx2 - mn2) * 100, k: 'pp' }],
+        src: srcDet, scope: winApplied ? winApplied.f + ' ~ ' + winApplied.t : scope
+      });
     }
     if (slope != null) {
       var dir = trendDirOf(slope);
@@ -531,15 +536,23 @@
     if (comp.length) {
       var self = comp.filter(function (c) { return c.self; })[0];
       var others = comp.filter(function (c) { return !c.self; }).sort(function (a, b2) { return (b2.score || 0) - (a.score || 0); });
-      if (self) b.add({ label: '本品竞品得分', value: fix(self.score * 100, 2) + '（第 ' + (self.rank || '—') + ' 位）', num: self.score * 100, unit: 'num', src: srcDet, scope: scope });
+      if (self) b.add({
+        label: '本品竞品得分', value: fix(self.score * 100, 2) + '（第 ' + (self.rank || '—') + ' 位）',
+        num: self.score * 100, unit: 'num',
+        nums: self.rank ? [{ v: self.score * 100, k: 'num' }, { v: self.rank, k: 'rank' }] : null,
+        src: srcDet, scope: scope
+      });
       others.slice(0, 3).forEach(function (c, i) {
         var dl = self ? (c.score - self.score) * 100 : null;
+        /* 竞品名次也登记成 rank 类型，报告写「第 2 位」时不会被判成编数 */
+        var ns = [{ v: c.score * 100, k: 'num' }];
+        if (c.rank) ns.push({ v: c.rank, k: 'rank' });
+        if (dl != null && dl > 0) ns.push({ v: dl, k: 'num' });
         b.add({
           label: '竞品 ' + (i + 1) + ' · ' + c.brand,
           value: fix(c.score * 100, 2) + '（第 ' + (c.rank || '—') + ' 位）' + (dl != null && dl > 0 ? '，领先本品 ' + fix(dl, 2) : ''),
           num: c.score * 100, unit: 'num',
-          /* 差值也登记，模型照抄「领先本品 28.41」时不会被误判为编数 */
-          nums: dl != null && dl > 0 ? [{ v: c.score * 100, k: 'num' }, { v: dl, k: 'num' }] : null,
+          nums: ns,
           src: srcDet, scope: scope
         });
       });

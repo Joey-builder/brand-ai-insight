@@ -565,7 +565,7 @@ URL 直达参数同样校验：`#/report?task=942&len=abc`、`#/insight?task=942
 
 ### 8.3 证据链：结论必须落在 E 编号上
 
-`AG.evidence(N, filters)` 把数据压成事实表（942 海尔：**43 条**，实时 38 条），每条带 `id / label / value / num / src / scope / kind`：
+`AG.evidence(N, filters)` 把数据压成事实表（942 海尔：**快照 45 条 / 实时 40 条**，后者少 5 条是因为原站 `answers` 与 `report/ai` 不在实时取数范围），每条带 `id / label / value / num / src / scope / kind`：
 
 | 段 | 事实举例 | 来源字段 |
 | --- | --- | --- |
@@ -583,8 +583,16 @@ URL 直达参数同样校验：`#/report?task=942&len=abc`、`#/insight?task=942
 
 **两段式调用**：
 
-1. `deepseek-reasoner` 摘要：只做归纳，输出 `{digest, notable[], dataGaps[]}`，每条 notable 必须带 E 编号；
-2. `deepseek-reasoner` 研判：拿「事实清单 + 摘要 + 规则判定」写六段 JSON（overview / metrics / trend / risks / causes / actions），每段带 `evidence[]`。
+1. **摘要**：只做归纳，输出 `{digest, notable[], dataGaps[]}`，每条 notable 必须带 E 编号；
+2. **研判**：拿「事实清单 + 摘要 + 规则判定」写六段 JSON（overview / metrics / trend / risks / causes / actions），每段带 `evidence[]`。
+
+两段都用同一个模型（默认 `deepseek-flash`，经 `https://api.in.zhihu.com/v1` 网关）。网关是 OpenAI 兼容协议，base URL 与模型名都在 `.env` 里配，换官方 `api.deepseek.com` 或别的兼容网关只改这两行：
+
+```
+DEEPSEEK_BASE_URL=https://api.in.zhihu.com/v1   # 没有 /vN 时自动补 /v1/chat/completions
+DEEPSEEK_API_KEY=sk-...
+MODEL=deepseek-flash                            # 前端也能覆盖（设置面板留空则用服务端默认）
+```
 
 **数字校验层**（`AG.validate`）：从报告正文抽出所有 `%`、`pp`、`第N位`、裸小数，逐个到证据表里比对（容差 0.06）；再扫引用编号是否存在于证据表、风险与归因是否至少有一个依据。不通过不会静默放过——报告顶部出现「校验发现 N 处待核」，并在导出文件里保留记录。
 
@@ -645,7 +653,8 @@ POST /insights/citationRate / citationPlatformLevel / citation-top-content
 | 跨类目一致性 | 942 / 997 / 994 / 1023 / 1025 / 709 六个项目，可见度、排名、Top1、Top3、问题数、命中率、零可见、一致性、本品位次、竞品数 11 项与快照逐字段相同 |
 | 零样本项目 | 1037 尚界、1034 花红药业：0% 可见度、10/10 零可见、无竞品无引用，仍能出完整六段报告（不编造竞品与信源） |
 | 解析覆盖 | 「海尔最近30天」「近两周」「半个月」「森海」（前缀兜底 → 两个品牌候选）「随便看看」（正确判为未识别） |
-| 失败态 | 代理不可达 / 未配置 Key / 未识别品牌 / 多候选 / 校验不通过，均有对应界面与操作 |
+| 失败态 | 代理不可达 / 未配置 Key / 未识别品牌 / 多候选 / 输出被截断 / 校验不通过，均有对应界面与操作 |
+| 真实模型全链路（942 海尔） | 解析 1ms → 取数 872ms（10 个问题）→ 证据 40 条 → 摘要 3803ms（6 条要点）→ 研判 5432ms（6 段）→ **校验 28 处引用全部命中、0 处待核**，报告顶部模型名回填 `deepseek-flash` |
 
 **实时链路的已知缺口**（页面上不掩盖）：原站 `answers` 与 `report/ai` 两个接口不在本次取数范围，所以实时模式下没有「回答原文条数」「AI 认知画像」两类事实（快照有）；「同品类均值」仍取自站内 288 项目快照，不随实时数据变化，报告里以证据来源列标明。
 
@@ -665,3 +674,16 @@ POST /insights/citationRate / citationPlatformLevel / citation-top-content
 另外把风险区做了去重：模型被要求复述规则结论，页面会把与规则卡同义的「模型卡」折叠，只保留带规则徽标的版本。
 
 最后补了一处上手成本：代理地址的默认值改为「页面由本地代理托管时自动指向当前源」，所以本机 `node server/index.js` 打开 8787 是**零配置**（实测：点「开始分析」直接出实时数据，止步于未配置 Key）；线上静态页因为拿不到代理，代理留空，并在页面顶部先说明两种接法，而不是等用户点了才弹「连不上代理」。
+
+### 8.9 接真实网关（api.in.zhihu.com）时的四个坑
+
+代理原本写死 `api.deepseek.com` + `deepseek-chat`。换成知乎侧网关后，模型也换成了推理模型 `deepseek-flash`，暴露了四个与「模型行为」而非「代码逻辑」相关的问题：
+
+| # | 现象 | 根因 | 处理 |
+| --- | --- | --- | --- |
+| 1 | 换网关后所有请求 404 | 代码把地址拼成 `BASE_URL + '/v1/chat/completions'`，网关本身已带 `/v1` | `BASE_URL` 可配，`/\/v\d+$/` 命中就不再补 `/v1`；`/api/health` 回显 `base` 便于排查 |
+| 2 | 一律 400 `This model does not support the requested response_format` | `deepseek-flash` 不支持 JSON 模式（官方 `deepseek-chat` 支持） | 代理默认**不传** `response_format`，靠提示词约束 + 前端 `parseJSON` 容错（去 ``` 围栏、截取首尾大括号）；需要强制时 `JSON_MODE=1`，且对 `reasoner` 类模型自动跳过 |
+| 3 | 摘要/研判报「不是合法 JSON」，实际是写了一半 | 推理模型的 `reasoning_content`（思考过程）**也计入 `max_tokens`**，4096 被思考吃光，`finish_reason=length` | 额度提到 8000（摘要）/ 14000（研判）；`readStream` 记录 `finish_reason`，两段都据 `length` 抛 `truncated` 专用错误，文案直接告诉用户「重试一次通常能过，或换非推理模型」 |
+| 4 | 校验稳定报 2 处「50% 在证据表中找不到」 | 模型把证据里的 `51.2%` 概括成「50%」/「近一半」 | 提示词加硬约束并举例：「证据里是 51.2% 就写 51.2%，不要写成 50% 或「近一半」；证据不足就写「数据不足」」；实测同一项目 0 处待核 |
+
+还有一处不是坑但值得记：报告顶部原先永远显示 `—`，因为模型名只在前端配置里猜；改为从 `/api/health` 取服务端**实际生效**的 `model` 回填，前端设置面板留空时也能显示真实值。
