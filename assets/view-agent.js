@@ -27,7 +27,7 @@
     /* 如果页面本身就是本地代理托管的（node server/index.js 会在 8787 同时托管前端），
        默认就把代理指向当前源，本地开箱即用；线上静态页则留空，走站内快照。 */
     var local = /^(127\.0\.0\.1|localhost|\[::1\])$/.test(location.hostname) ? location.origin : '';
-    var d = { mode: 'auto', proxy: local, model: '', key: '', stub: false };
+    var d = { mode: 'auto', proxy: local, model: '', key: '', base: '', stub: false };
     try {
       var s = JSON.parse(localStorage.getItem(CFG_KEY) || '{}');
       for (var k in s) if (s[k] !== undefined) d[k] = s[k];
@@ -131,14 +131,27 @@
     return pump();
   }
 
+  /* 纯前端直连时的接口地址：留空走官方，填了就按填的拼（已带 /vN 不再重复拼） */
+  function chatUrl(base) {
+    var b = String(base || '').trim().replace(/\/+$/, '') || 'https://api.deepseek.com';
+    return /\/v\d+$/.test(b) ? b + '/chat/completions' : b + '/v1/chat/completions';
+  }
+  /* 只有官方地址 + 非推理模型才带 response_format：网关（api.in.zhihu.com 等）与
+     flash / reasoner 类模型会直接 400，靠提示词约束 + parseJSON 容错更稳 */
+  function allowJsonMode(base, model) {
+    var official = !String(base || '').trim() || /api\.deepseek\.com/i.test(base);
+    return official && !/(reason|flash)/i.test(model || '');
+  }
+
   function directLLM(messages, opt, c) {
-    if (!c.key) return Promise.reject(errOf('nokey', '还没有配置 DeepSeek API Key'));
+    if (!c.key) return Promise.reject(errOf('nokey', '还没有配置 API Key'));
+    var url = chatUrl(c.base);
     var body = { model: c.model || 'deepseek-chat', messages: messages, stream: true, max_tokens: opt.maxTokens || 4096 };
-    if (opt.json && c.model !== 'deepseek-reasoner') body.response_format = { type: 'json_object' };
+    if (opt.json && allowJsonMode(c.base, body.model)) body.response_format = { type: 'json_object' };
     var ac = new AbortController();
     ST.abort = ac;
     var to = setTimeout(function () { ac.abort(); }, opt.timeout || 240000);
-    return fetch('https://api.deepseek.com/chat/completions', {
+    return fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + c.key },
       body: JSON.stringify(body),
@@ -147,7 +160,7 @@
       if (!r.ok) return r.text().then(function (t) {
         var m = t;
         try { m = JSON.parse(t).error.message; } catch (e) {}
-        throw errOf(r.status === 401 ? 'auth' : (r.status === 402 ? 'quota' : 'http'), 'DeepSeek ' + r.status + '：' + m);
+        throw errOf(r.status === 401 ? 'auth' : (r.status === 402 ? 'quota' : 'http'), url.replace(/^https?:\/\//, '').split('/')[0] + ' ' + r.status + '：' + m);
       });
       return readStream(r, function (d) { if (opt.onDelta) opt.onDelta(d); });
     }).then(function (r) {
@@ -492,8 +505,8 @@
     if (c.key || c.proxy || c.stub) return '';
     return '<div class="notice ag-first"><b>这台浏览器还没有可用的模型</b>' +
       '<p>点「开始分析」仍然会取数并生成证据链，但报告正文需要模型输出。两种接法：' +
-      '① 设置里填自己的 DeepSeek Key（直连，只存在本机 localStorage）；' +
-      '② 本机跑 <code>node server/index.js</code>，设置里把代理填成 <code>http://127.0.0.1:8787</code>（实时取数也走它）。</p>' +
+      '① 设置里填 API Key + API 地址（直连任意 OpenAI 兼容网关，只存在本机 localStorage，不开代理也能出报告）；' +
+      '② 本机跑 <code>node server/index.js</code>，设置里把代理填成 <code>http://127.0.0.1:8787</code>（顺带拿到实时取数，Key 留在服务端）。</p>' +
       '<div class="ag-err-actions"><button class="btn sm" id="agfirstset">去设置</button></div></div>';
   }
 
@@ -505,7 +518,7 @@
 
     root.innerHTML =
       '<div class="page-head fade ag-head"><div><h1>Agent 品牌分析</h1>' +
-      '<p>点选品牌监控项，或用一句话描述要查的品牌；自动取该项目全部数据 → DeepSeek 摘要与研判 → 带证据编号的结构化报告。</p></div>' +
+      '<p>点选品牌监控项，或用一句话描述要查的品牌；自动取该项目全部数据 → 模型摘要与研判 → 带证据编号的结构化报告。</p></div>' +
       '<div class="head-actions"><button class="btn" id="agset">设置</button>' +
       '<button class="btn" id="agreset">重新分析</button></div></div>' +
 
@@ -645,9 +658,9 @@
 
   function paintError() {
     var kinds = {
-      nokey: { t: '还没有配置模型', d: '纯前端模式填 DeepSeek Key，或启动本地代理。', act: '去设置' },
+      nokey: { t: '还没有配置模型', d: '纯前端模式填 API Key + API 地址（任意 OpenAI 兼容网关），或启动本地代理。', act: '去设置' },
       auth: { t: '鉴权失败', d: 'Key 无效或已过期；代理模式下请检查及木账号密码。', act: '去设置' },
-      quota: { t: '额度不足', d: 'DeepSeek 账户余额不足。', act: '去设置' },
+      quota: { t: '额度不足', d: '账户余额不足，或这个 Key 没有该模型的权限。', act: '去设置' },
       timeout: { t: '调用超时', d: '推理模型耗时较长，可重试或改用 deepseek-chat。', act: '重试' },
       json: { t: '返回格式异常', d: '模型没有按 JSON 输出。原文已保留，可展开查看后重试。', act: '重试' },
       truncated: { t: '输出被截断', d: '模型的思考过程也计入 max_tokens，这次没写完。重试一次通常能过；仍失败可在设置里换 deepseek-chat 这类非推理模型。', act: '重试' },
@@ -879,7 +892,11 @@
       '<label>代理地址</label>' +
       '<input id="agproxy" class="ag-in" value="' + esc(c.proxy) + '" placeholder="http://127.0.0.1:8787">' +
 
-      '<label>DeepSeek API Key（纯前端直连时用）</label>' +
+      '<label>API 地址（纯前端直连时用，留空走官方 api.deepseek.com）</label>' +
+      '<input id="agbase" class="ag-in" value="' + esc(c.base) + '" placeholder="https://api.in.zhihu.com/v1">' +
+      '<p class="ag-tip">OpenAI 兼容网关都行：地址已带 <code>/v1</code> 就不再重复拼。换网关时 Key 与模型名要跟着换。</p>' +
+
+      '<label>API Key（纯前端直连时用）</label>' +
       '<input id="agkey" class="ag-in" type="password" value="' + esc(c.key) + '" placeholder="sk-...">' +
       '<p class="ag-tip">只存在本机 localStorage，不会写入仓库；代理模式下 Key 放服务端 .env，这里留空。</p>' +
 
@@ -920,6 +937,7 @@
       saveCfg({
         mode: mode,
         proxy: $('agproxy').value.trim(),
+        base: $('agbase').value.trim(),
         key: $('agkey').value.trim(),
         model: $('agmodel').value.trim(),
         stub: $('agstub').checked

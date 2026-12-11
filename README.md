@@ -61,7 +61,7 @@ open http://127.0.0.1:8787/#/agent
 
 模型不写死：`DEEPSEEK_BASE_URL` + `MODEL` 两个变量就能换网关（默认 `https://api.deepseek.com` + `deepseek-chat`；用 `https://api.in.zhihu.com/v1` + `deepseek-flash` 也直接跑，地址已带 `/vN` 时不会再重复拼）。推理模型（`deepseek-flash` / `deepseek-reasoner`）的思考 token 也计入 `max_tokens`，代理已把额度分别拉到 8000（摘要）/ 14000（研判）并识别 `finish_reason=length` 给出「输出被截断」提示。
 
-`.env` 已在 `.gitignore` 里；代理只监听 `127.0.0.1`，非本机请求直接 403。不想跑代理也能用：直接开线上站点，在「设置」里选「纯前端（快照）」并填一个 DeepSeek Key（只存在自己的 localStorage）。
+`.env` 已在 `.gitignore` 里；代理只监听 `127.0.0.1`，非本机请求直接 403。不想跑代理也能用：直接开线上站点，在「设置」里选「纯前端（快照）」并填 **API Key + API 地址**（默认 `https://api.deepseek.com`，填 `https://api.in.zhihu.com/v1` 这类兼容网关也行，网关返回 `Access-Control-Allow-Origin: *` 才能直连），两者都只存在自己的 localStorage。代价是没有实时取数，报告基于站内快照（证据 45 条，实时是 40 条）。
 
 ---
 
