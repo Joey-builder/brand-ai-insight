@@ -4,6 +4,11 @@
 
   var NAV = [
     {
+      g: '智能', items: [
+        { k: 'agent', t: 'Agent 品牌分析', i: 'spark', h: '#/agent' }
+      ]
+    },
+    {
       g: '概览', items: [
         { k: 'overview', t: '分析总览', i: 'grid', h: '#/overview' }
       ]
@@ -57,6 +62,7 @@
       wrap.addEventListener('click', function (e) {
         if (e.target === wrap || e.target.id === 'mx') wrap.remove();
       });
+      return wrap;
     }
   };
   window.App = App;
@@ -84,11 +90,14 @@
     return { path: path, seg: seg, params: new URLSearchParams(qs) };
   }
 
+  var CUR = '';   /* 当前顶层路由，resize 时用来判断能否只重绘而不重建 */
+
   function route() {
     var r = parse();
     var view = document.getElementById('view');
     var seg = r.seg;
     var top = seg[0] || 'overview';
+    CUR = top;
 
     var active = top;
     if (top === 'monitor') active = 'monitor';
@@ -98,6 +107,7 @@
 
     try {
       if (top === 'overview') ViewOverview.render(view);
+      else if (top === 'agent') ViewAgent.render(view, r.params);
       else if (top === 'intent') ViewIntent.render(view, r.params);
       else if (top === 'cite') ViewCite.render(view, r.params);
       else if (top === 'qa') ViewQA.render(view, r.params);
@@ -138,6 +148,11 @@
   var rt;
   window.addEventListener('resize', function () {
     clearTimeout(rt);
-    rt = setTimeout(function () { route(); }, 260);
+    rt = setTimeout(function () {
+      /* Agent 页有自己的状态机：整页重建会把已生成的报告连同输入一起清空，
+       * 交给视图自己重绘（只重画图表/卡片），其余页面按老逻辑重跑路由。 */
+      if (CUR === 'agent' && window.ViewAgent && ViewAgent.onResize) { ViewAgent.onResize(); return; }
+      route();
+    }, 260);
   });
 })();

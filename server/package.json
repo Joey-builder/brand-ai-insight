@@ -1,0 +1,13 @@
+{
+  "name": "brand-ai-insight-proxy",
+  "version": "1.0.0",
+  "private": true,
+  "description": "本地代理：及木原站实时取数 + DeepSeek 流式分析转发，并托管前端静态文件",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

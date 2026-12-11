@@ -43,7 +43,7 @@
   };
 
   /* ---------------- 引用 / 问答 懒加载 ---------------- */
-  var VER = '131';
+  var VER = '134';
 
   function lazy(getter, file, key) {
     return function () {
@@ -195,7 +195,8 @@
     dot: 'M8 6a2 2 0 1 0 0 4 2 2 0 0 0 0-4z',
     cal: 'M2.5 4h11v9.5h-11zM2.5 7h11M5.5 2.2v3M10.5 2.2v3M5.5 9.5h1.2M9.3 9.5h1.2',
     arrow: 'M3 8h10M9 4l4 4-4 4',
-    info: 'M8 1.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13zm0 3v.01M8 7v4'
+    info: 'M8 1.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13zm0 3v.01M8 7v4',
+    spark: 'M8 1.4l1.7 4.9 4.9 1.7-4.9 1.7L8 14.6l-1.7-4.9L1.4 8l4.9-1.7z'
   };
 
   S.icon = function (name, size, color) {

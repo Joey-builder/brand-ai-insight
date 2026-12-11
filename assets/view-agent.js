@@ -1,0 +1,903 @@
+/* view-agent.js — Agent 品牌分析：输入解析 → 取数 → 模型摘要 → 模型研判 → 数字校验 → 报告 */
+(function () {
+  'use strict';
+
+  var A = window.AG;
+  var ST = {
+    phase: 'idle',
+    err: null, errKind: '',
+    parsed: null, taskId: null, N: null, E: null,
+    digest: null, report: null, vres: null, findings: [],
+    steps: [], started: 0, abort: null, note: ''
+  };
+  var FILTERS = { days: null, range: null, platforms: [] };
+
+  /* ---------------- 基础工具 ---------------- */
+  function $(id) { return document.getElementById(id); }
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) {
+    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
+  function pct(v, d) { return v == null ? '—' : (v * 100).toFixed(d == null ? 2 : d) + '%'; }
+  function fix(v, d) { return v == null ? '—' : Number(v).toFixed(d == null ? 2 : d); }
+  function nowMs() { return (window.performance || Date).now ? performance.now() : Date.now(); }
+  function md() { return new Date().toLocaleString('zh-CN', { hour12: false }); }
+
+  /* ---------------- 配置 ---------------- */
+  var CFG_KEY = 'ag.cfg.v1';
+  function cfg() {
+    var d = { mode: 'auto', proxy: 'http://127.0.0.1:8787', model: 'deepseek-reasoner', key: '', stub: false };
+    try {
+      var s = JSON.parse(localStorage.getItem(CFG_KEY) || '{}');
+      for (var k in s) if (s[k] !== undefined) d[k] = s[k];
+    } catch (e) {}
+    if (localStorage.getItem('ag.stub') === '1') d.stub = true;
+    return d;
+  }
+  function saveCfg(patch) {
+    var c = cfg();
+    for (var k in patch) c[k] = patch[k];
+    localStorage.setItem(CFG_KEY, JSON.stringify(c));
+    if (patch.stub === false) localStorage.removeItem('ag.stub');
+    if (patch.stub === true) localStorage.setItem('ag.stub', '1');
+    return c;
+  }
+
+  /* ---------------- 步骤 ---------------- */
+  function step(k, label) {
+    var s = ST.steps.filter(function (x) { return x.k === k; })[0];
+    if (!s) { s = { k: k, label: label, state: 'wait', ms: 0, t0: 0 }; ST.steps.push(s); }
+    return s;
+  }
+  function begin(k, label) {
+    var s = step(k, label);
+    s.state = 'run'; s.t0 = nowMs();
+    paintSteps();
+  }
+  function end(k, state, note) {
+    var s = step(k);
+    if (!s) return;
+    s.state = state || 'done';
+    s.ms = Math.round(nowMs() - (s.t0 || nowMs()));
+    if (note) s.note = note;
+    paintSteps();
+  }
+
+  function paintSteps() {
+    var box = $('agsteps');
+    if (!box) return;
+    if (!ST.steps.length) { box.innerHTML = ''; box.style.display = 'none'; return; }
+    box.style.display = '';
+    var icon = { wait: '○', run: '◍', done: '✓', fail: '✕', skip: '–' };
+    box.innerHTML = '<div class="ag-steps">' + ST.steps.map(function (s) {
+      return '<div class="ag-step ' + s.state + '"><span class="ico">' + (icon[s.state] || '○') + '</span>' +
+        '<span class="lb">' + esc(s.label) + '</span>' +
+        (s.note ? '<span class="nt">' + esc(s.note) + '</span>' : '') +
+        (s.ms ? '<span class="ms">' + s.ms + 'ms</span>' : '') + '</div>';
+    }).join('') + '</div>';
+  }
+
+  /* ---------------- 模型调用 ---------------- */
+  function parseJSON(txt) {
+    var s = String(txt || '').trim();
+    s = s.replace(/^```(?:json)?/i, '').replace(/```$/, '').trim();
+    try { return JSON.parse(s); } catch (e) {}
+    var a = s.indexOf('{'), b = s.lastIndexOf('}');
+    if (a >= 0 && b > a) {
+      try { return JSON.parse(s.slice(a, b + 1)); } catch (e2) {}
+    }
+    return null;
+  }
+
+  function llm(messages, opt) {
+    opt = opt || {};
+    var c = cfg();
+    if (c.stub) return stubLLM(messages, opt);
+    if (c.mode === 'proxy' || (c.mode === 'auto' && c.proxy && !c.key)) return proxyLLM(messages, opt, c);
+    return directLLM(messages, opt, c);
+  }
+
+  function readStream(res, onDelta) {
+    var reader = res.body.getReader();
+    var dec = new TextDecoder();
+    var buf = '', out = '', reason = '';
+    function pump() {
+      return reader.read().then(function (r) {
+        if (r.done) return { content: out, reasoning: reason };
+        buf += dec.decode(r.value, { stream: true });
+        var parts = buf.split('\n\n');
+        buf = parts.pop();
+        parts.forEach(function (blk) {
+          blk.split('\n').forEach(function (line) {
+            line = line.trim();
+            if (line.indexOf('data:') !== 0) return;
+            var data = line.slice(5).trim();
+            if (!data || data === '[DONE]') return;
+            var j = null;
+            try { j = JSON.parse(data); } catch (e) { return; }
+            if (j.error) throw new Error(j.error.message || JSON.stringify(j.error));
+            var d = j.choices && j.choices[0] && (j.choices[0].delta || j.choices[0].message);
+            if (!d) return;
+            if (d.reasoning_content) { reason += d.reasoning_content; onDelta({ reasoning: d.reasoning_content }); }
+            if (d.content) { out += d.content; onDelta({ delta: d.content }); }
+          });
+        });
+        return pump();
+      });
+    }
+    return pump();
+  }
+
+  function directLLM(messages, opt, c) {
+    if (!c.key) return Promise.reject(errOf('nokey', '还没有配置 DeepSeek API Key'));
+    var body = { model: c.model || 'deepseek-chat', messages: messages, stream: true, max_tokens: opt.maxTokens || 4096 };
+    if (opt.json && c.model !== 'deepseek-reasoner') body.response_format = { type: 'json_object' };
+    var ac = new AbortController();
+    ST.abort = ac;
+    var to = setTimeout(function () { ac.abort(); }, opt.timeout || 240000);
+    return fetch('https://api.deepseek.com/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + c.key },
+      body: JSON.stringify(body),
+      signal: ac.signal
+    }).then(function (r) {
+      if (!r.ok) return r.text().then(function (t) {
+        var m = t;
+        try { m = JSON.parse(t).error.message; } catch (e) {}
+        throw errOf(r.status === 401 ? 'auth' : (r.status === 402 ? 'quota' : 'http'), 'DeepSeek ' + r.status + '：' + m);
+      });
+      return readStream(r, function (d) { if (opt.onDelta) opt.onDelta(d); });
+    }).then(function (r) {
+      clearTimeout(to);
+      return r;
+    }).catch(function (e) {
+      clearTimeout(to);
+      if (e && e.name === 'AbortError') throw errOf('timeout', '调用超时（' + Math.round((opt.timeout || 240000) / 1000) + 's），可重试');
+      throw e;
+    });
+  }
+
+  function proxyLLM(messages, opt, c) {
+    var base = String(c.proxy || '').replace(/\/$/, '');
+    if (!base) return Promise.reject(errOf('nokey', '还没有配置代理地址'));
+    var ac = new AbortController();
+    ST.abort = ac;
+    var to = setTimeout(function () { ac.abort(); }, opt.timeout || 240000);
+    return fetch(base + '/api/analyze', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: c.model, messages: messages, json: !!opt.json, maxTokens: opt.maxTokens || 4096 }),
+      signal: ac.signal
+    }).then(function (r) {
+      if (!r.ok) return r.text().then(function (t) {
+        var m = t, code = '';
+        try { var j = JSON.parse(t); m = j.error || t; code = j.code || ''; } catch (e) {}
+        var kind = code === 'NO_KEY' ? 'nokey'
+          : (r.status === 401 || code === 'AUTH') ? 'auth'
+          : (r.status === 402 || code === 'QUOTA') ? 'quota' : 'http';
+        throw errOf(kind, m);
+      });
+      return readStream(r, function (d) { if (opt.onDelta) opt.onDelta(d); });
+    }).then(function (r) { clearTimeout(to); return r; }).catch(function (e) {
+      clearTimeout(to);
+      if (e && e.name === 'AbortError') throw errOf('timeout', '调用超时，可重试');
+      if (e && e.message === 'Failed to fetch') throw errOf('proxy', '连不上代理 ' + base + '，确认已运行 node server/index.js');
+      throw e;
+    });
+  }
+
+  function errOf(kind, msg) { var e = new Error(msg); e.kind = kind; return e; }
+
+  /* 本地桩：只用于界面自测，界面上会明确标注「未调用模型」 */
+  function stubLLM(messages, opt) {
+    var sys = messages[0] && messages[0].content || '';
+    var isDigest = /摘要/.test(sys);
+    return new Promise(function (res) {
+      setTimeout(function () {
+        if (isDigest) {
+          res({ content: JSON.stringify({ digest: '（本地桩）品牌在所选窗口内可见度中等偏上，平台之间存在明显分化，趋势平稳。', notable: [], dataGaps: [] }), reasoning: '', stub: true });
+        } else {
+          var user = (messages[1] && messages[1].content) || '';
+          var ids = (user.match(/E\d{2}/g) || []).slice(0, 6);
+          res({ content: JSON.stringify({
+            overview: '（本地桩输出，未调用模型）该品牌在所选区间内的表现已按证据表列示，详见关键指标与趋势。',
+            metrics: [{ label: 'AI 可见度', value: '见证据表', evidence: ids.slice(0, 1) }],
+            trend: { summary: '趋势以证据表中的斜率与波动率为准。', evidence: ids.slice(1, 2) },
+            risks: [{ title: '示例风险项', severity: 'mid', detail: '仅用于验证渲染，不代表真实结论。', evidence: ids.slice(0, 1) }],
+            causes: [{ point: '示例归因', basis: '示例依据', evidence: ids.slice(0, 1) }],
+            actions: [{ action: '示例建议', why: '示例理由', owner: '内容', horizon: '30 天', evidence: ids.slice(0, 1) }]
+          }), reasoning: '', stub: true });
+        }
+      }, 260);
+    });
+  }
+
+  /* ---------------- 提示词 ---------------- */
+  function factLines(E) {
+    return E.facts.filter(function (f) { return f.kind !== 'meta'; }).map(function (f) {
+      return f.id + '｜' + f.label + '｜' + f.value + '｜来源：' + f.src + '｜口径：' + (f.scope || '—');
+    }).join('\n');
+  }
+  function metaLines(E) {
+    return E.facts.filter(function (f) { return f.kind === 'meta'; }).map(function (f) {
+      return f.id + '｜' + f.label + '｜' + f.value;
+    }).join('\n');
+  }
+  function questionLines(E, n) {
+    var qs = (E.N.questions || []).map(function (q) {
+      var arr = (q.p || []).map(function (x) { return x.vis == null ? 0 : x.vis; });
+      var avg = arr.length ? arr.reduce(function (a, b) { return a + b; }, 0) / arr.length : 0;
+      return { q: q.q, dim: q.dim || '', avg: avg, n: arr.length };
+    }).sort(function (a, b) { return a.avg - b.avg; });
+    var low = qs.slice(0, 8).map(function (x) { return '· ' + (x.q || '').slice(0, 60) + '（' + pct(x.avg, 1) + '，' + x.dim + '）'; });
+    var high = qs.slice(-4).reverse().map(function (x) { return '· ' + (x.q || '').slice(0, 60) + '（' + pct(x.avg, 1) + '，' + x.dim + '）'; });
+    return { low: low.slice(0, n || 8), high: high.slice(0, 4), total: qs.length };
+  }
+
+  function stage1Messages(E) {
+    var ql = questionLines(E);
+    var sys = '你是品牌 AI 可见度分析助手。你的任务是把结构化事实压缩成「分析用摘要」，只做归纳，不新增事实、不改动数字。' +
+      '所有数字必须来自给定事实，并在引用处标注证据编号（如 E07）。输出必须是严格 JSON，不要输出任何解释文字。';
+    var user = [
+      '## 项目元信息', metaLines(E),
+      '\n## 事实清单（编号｜指标｜数值｜来源｜口径）', factLines(E),
+      '\n## 平台分解', (E.N.platStats || []).map(function (p) { return p.p + '：' + pct(p.avg) + '（' + p.n + ' 条）'; }).join('；') || '无',
+      '\n## 竞品', (E.N.comp || []).map(function (c) { return (c.self ? '★' : '') + c.brand + '：' + fix(c.score * 100, 2) + '（第 ' + c.rank + '）'; }).join('；') || '无',
+      '\n## 引用结构', ((E.N.cite || {}).rate || []).slice(0, 5).map(function (r) { return r.name + ' ' + pct(r.pct, 1); }).join('；') || '无',
+      '\n## 可见度最低的 ' + ql.low.length + ' 个问题', ql.low.join('\n') || '无',
+      '\n## 可见度最高的 4 个问题', ql.high.join('\n') || '无',
+      '\n## 输出格式',
+      '{"digest":"200 字以内的整体判断，须含具体数值与证据编号","notable":[{"text":"值得注意的点","evidence":["E07"]}],"dataGaps":["数据缺口或不可比之处"]}',
+      'notable 给 3–6 条；dataGaps 只写真实存在的缺口（如某平台无样本、趋势采样不足），没有就给空数组。'
+    ].join('\n');
+    return [{ role: 'system', content: sys }, { role: 'user', content: user }];
+  }
+
+  function stage2Messages(E, digest) {
+    var findings = E.findings || ST.findings || [];
+    var sys = '你是资深品牌策略分析师。你要基于「证据清单」和「摘要」写一份中文品牌分析报告，输出严格 JSON。\n' +
+      '硬性规则：\n' +
+      '1) 任何数字都必须来自证据清单，逐字使用，不得自行计算新数字、不得四舍五入到清单外的值；证据不足就写「数据不足」，不要编。\n' +
+      '2) risks、causes 的每一条都必须在 evidence 里给出至少 1 个证据编号。\n' +
+      '3) 规则引擎已判定的异常（ruleFindings）必须全部出现在 risks 中，可以补充解释但不能遗漏、不能改写其数值。\n' +
+      '4) 结论要落到「可见度/排名/平台差异/问题结构/信源结构/竞品」这些可核查的维度上，避免空话。\n' +
+      '5) 只输出 JSON。';
+    var user = [
+      '## 证据清单', factLines(E),
+      '\n## 摘要（上一步）', JSON.stringify(digest || {}, null, 1),
+      '\n## 规则引擎判定（必须全部进入 risks）',
+      findings.map(function (f, i) { return 'R' + (i + 1) + ' [' + f.level + '] ' + f.text + ' 证据：' + (f.ev || []).join(' '); }).join('\n') || '无',
+      '\n## 输出 JSON 结构',
+      '{\n' +
+      ' "overview": "品牌概况：定位、监测范围、整体位置（120–200 字）",\n' +
+      ' "metrics": [{"label":"指标名","value":"数值（照抄证据）","evidence":["E02"]}],\n' +
+      ' "trend": {"summary":"趋势变化描述，含斜率与波动","evidence":["E11"]},\n' +
+      ' "risks": [{"title":"风险点标题","severity":"high|mid|low","detail":"说明","evidence":["E12"]}],\n' +
+      ' "causes": [{"point":"原因研判结论","basis":"依据什么事实推出","evidence":["E03"]}],\n' +
+      ' "actions": [{"action":"具体动作","why":"为什么","owner":"内容|投放|产品|公关","horizon":"7天|30天|90天","evidence":["E03"]}]\n' +
+      '}\n' +
+      'metrics 给 4–6 条；risks 2–5 条；causes 2–4 条；actions 3–5 条。'
+    ].join('\n');
+    return [{ role: 'system', content: sys }, { role: 'user', content: user }];
+  }
+
+  /* ---------------- 主流程 ---------------- */
+  function reset(keepInput) {
+    ST.phase = 'idle'; ST.err = null; ST.errKind = '';
+    ST.N = null; ST.E = null; ST.digest = null; ST.report = null; ST.vres = null; ST.findings = [];
+    ST.steps = []; ST.note = ''; ST.raw = null;
+    if (!keepInput) ST.parsed = null;
+    paintSteps();
+    var out = $('agout'); if (out) out.innerHTML = '';
+    var st = $('agstate'); if (st) st.innerHTML = '';
+  }
+
+  function run(opts) {
+    opts = opts || {};
+    if (ST.phase === 'collecting' || ST.phase === 'summarizing' || ST.phase === 'analyzing') {
+      if (ST.abort) ST.abort.abort();
+    }
+    reset(true);
+    ST.started = nowMs();
+
+    var chain = Promise.resolve();
+
+    /* 1. 解析 */
+    if (opts.text) {
+      chain = chain.then(function () {
+        ST.phase = 'resolving';
+        begin('parse', '解析输入');
+        var p = A.parse(opts.text);
+        ST.parsed = p;
+        FILTERS.days = p.filters.days;
+        FILTERS.range = p.filters.range;
+        FILTERS.platforms = p.filters.platforms || [];
+        end('parse', p.matched ? 'done' : 'fail', p.matched ? ('品牌=' + p.brand) : '未识别到品牌');
+        if (!p.matched) {
+          renderChips(null);
+          throw errOf('nobrand', '没在这句话里识别到监控项中的品牌。可以换成品牌名，或直接从下面的列表里选一个项目。');
+        }
+        if (p.ambiguous) {
+          ST.phase = 'pick';
+          renderChips(null);
+          paintPick(p.candidates);
+          throw errOf('pick', '');
+        }
+        renderChips(p);
+        return p.brandId;
+      });
+    } else if (opts.taskId) {
+      chain = chain.then(function () {
+        begin('parse', '确认项目');
+        if (!opts.fromPick) ST.parsed = null;
+        end('parse', 'done', opts.fromPick ? '已选候选' : '手动选择');
+        return opts.taskId;
+      });
+    }
+
+    /* 2. 取数 */
+    chain = chain.then(function (taskId) {
+      ST.taskId = taskId;
+      ST.phase = 'collecting';
+      renderChips(ST.parsed || chipsOfTask(taskId));
+      begin('collect', '取数');
+      var c = cfg();
+      var useLive = !c.stub && (c.mode === 'proxy' || (c.mode === 'auto' && !!c.proxy));
+      if (useLive) {
+        return collectLive(taskId, c).then(function (N) {
+          /* 空数据护栏：新建但未启动监测的任务没有任何样本，
+           * 拿空证据去问模型只会换来一份通篇「数据不足」的报告，不如直接说清楚。 */
+          if (!(N.questions || []).length && N.vis == null) {
+            end('collect', 'fail', '该项目没有可用样本');
+            ST.errKind = 'nodata';
+            ST.err = '这个任务（' + (N.brand || '') + ' / ' + (N.name || '') +
+              '）在原站还没有采到任何问答样本，可能刚建好但未启动监测。';
+            paintNoData(taskId);
+            throw errOf('handled', '');
+          }
+          end('collect', 'done', '实时 · 原站 ' + (N.questions || []).length + ' 个问题');
+          return N;
+        }).catch(function (e) {
+          end('collect', 'fail', e.message);
+          ST.errKind = 'collect';
+          paintCollectError(e, taskId);
+          throw errOf('handled', '');
+        });
+      }
+      return A.snapshot(taskId).then(function (N) {
+        end('collect', 'done', '快照 · ' + (N.questions || []).length + ' 个问题');
+        return N;
+      });
+    });
+
+    /* 3. 证据 + 规则 */
+    chain = chain.then(function (N) {
+      ST.N = N;
+      var E = A.evidence(N, { days: FILTERS.days, range: FILTERS.range });
+      if (FILTERS.platforms && FILTERS.platforms.length && N.platStats && N.platStats.length) {
+        E.N.platStats = N.platStats.filter(function (p) { return FILTERS.platforms.indexOf(p.p) >= 0; });
+      }
+      ST.E = E;
+      ST.findings = A.anomalies(E);
+      E.findings = ST.findings;
+      begin('evidence', '构建证据链');
+      end('evidence', 'done', E.facts.length + ' 条证据');
+      return E;
+    });
+
+    /* 4. 摘要 */
+    chain = chain.then(function (E) {
+      ST.phase = 'summarizing';
+      begin('digest', '模型摘要');
+      return llm(stage1Messages(E), { json: true, maxTokens: 1800, onDelta: function () {} })
+        .then(function (r) {
+          var j = parseJSON(r.content);
+          if (!j) throw errOf('json', '摘要阶段返回的不是合法 JSON');
+          ST.digest = j;
+          end('digest', 'done', (j.notable || []).length + ' 条要点');
+          return { E: E, digest: j };
+        })
+        .catch(function (e) {
+          end('digest', 'fail', e.kind === 'nokey' ? '未配置模型' : e.message);
+          throw e;
+        });
+    });
+
+    /* 5. 分析 */
+    chain = chain.then(function (ctx) {
+      ST.phase = 'analyzing';
+      begin('analyze', '模型研判');
+      var buf = 0;
+      return llm(stage2Messages(ctx.E, ctx.digest), {
+        json: true, maxTokens: 4096,
+        onDelta: function (d) {
+          if (d.delta) { buf += d.delta.length; var p = $('agstream'); if (p) p.textContent = '已生成 ' + buf + ' 字'; }
+          if (d.reasoning) { var r = $('agthink'); if (r) { r.hidden = false; r.textContent = (r.textContent + d.reasoning).slice(-1200); } }
+        }
+      }).then(function (r) {
+        var j = parseJSON(r.content);
+        if (!j) {
+          ST.raw = r.content;
+          throw errOf('json', '分析阶段返回的不是合法 JSON（已保留原文，可展开查看）');
+        }
+        ST.report = j;
+        end('analyze', 'done', '6 段结构');
+        return j;
+      }).catch(function (e) {
+        end('analyze', 'fail', e.message);
+        throw e;
+      });
+    });
+
+    /* 6. 校验 + 渲染 */
+    chain = chain.then(function (r) {
+      ST.phase = 'validating';
+      begin('validate', '数字与依据校验');
+      ST.vres = A.validate(r, ST.E);
+      end('validate', ST.vres.issues.length ? 'fail' : 'done',
+        ST.vres.issues.length ? ST.vres.issues.length + ' 处待核' : ST.vres.count.cited + ' 处引用全部命中');
+      ST.phase = 'done';
+      ST.abort = null;
+      paintReport();
+    }).catch(function (e) {
+      if (e && e.kind === 'handled') return;
+      if (e && e.kind === 'pick') return;
+      ST.phase = 'error';
+      ST.err = e && e.message || String(e);
+      ST.errKind = e && e.kind || 'unknown';
+      paintError();
+    });
+  }
+
+  /* 实时取数 */
+  function collectLive(taskId, c) {
+    var base = String(c.proxy || '').replace(/\/$/, '');
+    return fetch(base + '/api/collect?taskId=' + encodeURIComponent(taskId), { headers: { 'Accept': 'application/json' } })
+      .then(function (r) {
+        return r.text().then(function (t) {
+          var j = null;
+          try { j = JSON.parse(t); } catch (e) {}
+          if (!r.ok || !j || j.ok === false) {
+            var msg = (j && (j.error || j.message)) || ('HTTP ' + r.status);
+            throw errOf(r.status === 401 ? 'auth' : 'collect', msg);
+          }
+          var N = A.fromLive(j.data || j);
+          N.facts = (N.questions || []).length;
+          return N;
+        });
+      })
+      .catch(function (e) {
+        if (e && e.message === 'Failed to fetch') throw errOf('proxy', '连不上代理 ' + base + '，确认已运行 node server/index.js');
+        throw e;
+      });
+  }
+
+  /* ---------------- 渲染：骨架 ---------------- */
+  function render(root, params) {
+    A.boot(S);
+    ST.phase = 'idle';
+    var preselect = params && params.get('task') ? +params.get('task') : null;
+    var q0 = params && params.get('q') ? params.get('q') : '';
+
+    root.innerHTML =
+      '<div class="page-head fade ag-head"><div><h1>Agent 品牌分析</h1>' +
+      '<p>点选品牌监控项，或用一句话描述要查的品牌；自动取该项目全部数据 → DeepSeek 摘要与研判 → 带证据编号的结构化报告。</p></div>' +
+      '<div class="head-actions"><button class="btn" id="agset">设置</button>' +
+      '<button class="btn" id="agreset">重新分析</button></div></div>' +
+
+      '<div class="card ag-input">' +
+      '<div class="ag-row">' +
+      '<input id="agq" class="ag-q" type="text" autocomplete="off" ' +
+      'placeholder="例如：看下海尔最近 30 天在 DeepSeek 的表现，顺便对比竞品" value="' + esc(q0) + '">' +
+      '<button class="btn primary" id="aggo">开始分析</button></div>' +
+      '<div class="ag-row sub"><span class="ag-cap">或选择监控项</span><span id="agpick"></span>' +
+      '<span class="ag-hint">支持「近 30 天」「只看豆包」「对比竞品」等说法</span></div>' +
+      '<div class="ag-chips" id="agchips"></div>' +
+      '</div>' +
+
+      '<div id="agsteps"></div>' +
+      '<div id="agstate"></div>' +
+      '<div id="agout"></div>';
+
+    /* 监控项选择器 */
+    var opts = S.tasks.filter(function (t) { return t.brand; }).map(function (t) {
+      return { v: t.id, l: t.brand + ' · ' + t.cat, s: t.name };
+    });
+    var f = S.oneFilter({ icon: 'module', value: preselect || '', all: '选择监控项（288）', ph: '搜索品牌 / 项目名 / 品类…', options: opts, width: 240 },
+      function (v) { if (v) { ST.parsed = null; run({ taskId: +v }); } });
+    $('agpick').innerHTML = f.html;
+    f.bind($('agpick'));
+
+    $('aggo').onclick = function () {
+      var q = $('agq').value.trim();
+      if (!q) { $('agq').focus(); App.toast('先输入一句话，或从下面选一个监控项'); return; }
+      run({ text: q });
+    };
+    $('agq').onkeydown = function (e) { if (e.key === 'Enter') $('aggo').click(); };
+    $('agreset').onclick = function () { reset(); $('agq').value = ''; renderChips(null); };
+    $('agset').onclick = openSettings;
+
+    renderChips(null);
+    if (q0) run({ text: q0 });
+    else if (preselect) run({ taskId: preselect });
+  }
+
+  /* 选择型入口没有自然语言条件，用项目本身补一组条件条 */
+  function chipsOfTask(id) {
+    var t = S.task(id);
+    if (!t) return null;
+    return {
+      brand: t.brand, brandId: t.id,
+      filters: { label: '全部时间', platforms: [] },
+      notes: []
+    };
+  }
+
+  /* 条件条：把解析结果显式回显，可逐项去掉 */
+  function renderChips(p) {
+    var box = $('agchips');
+    if (!box) return;
+    if (!p) { box.innerHTML = ''; box.style.display = 'none'; return; }
+    box.style.display = '';
+    var items = [];
+    items.push({ k: 'brand', t: '品牌：' + (p.brand || '—') + (p.brandId ? '（项目 ' + p.brandId + '）' : '') });
+    items.push({ k: 'time', t: '时间：' + p.filters.label });
+    if ((p.filters.platforms || []).length) items.push({ k: 'plat', t: '平台：' + p.filters.platforms.join('、') });
+    if ((p.filters.dims || []).length) items.push({ k: 'dim', t: '关注：' + p.filters.dims.join('、') });
+    box.innerHTML = '<span class="ag-cap">已识别</span>' + items.map(function (x) {
+      return '<span class="ag-chip" data-k="' + x.k + '">' + esc(x.t) + '</span>';
+    }).join('') + ((p.notes || []).length ? '<span class="ag-note">' + esc(p.notes.join('；')) + '</span>' : '');
+  }
+
+  /* 多候选 */
+  function paintPick(cands) {
+    var box = $('agout');
+    box.innerHTML = '<div class="card ag-pick"><div class="card-head"><div><h3>匹配到多个品牌</h3>' +
+      '<p>选一个继续，或换个更具体的说法</p></div></div>' +
+      cands.map(function (c, i) {
+        return '<div class="ag-cand" data-id="' + c.id + '"><span class="nm">' + esc(c.brand) + '</span>' +
+          '<span class="ct">' + esc(c.cat || '—') + '</span><span class="pj">' + esc(c.name || '') + '</span>' +
+          '<span class="go">选择 →</span></div>';
+      }).join('') + '</div>';
+    box.querySelectorAll('.ag-cand').forEach(function (el) {
+      el.onclick = function () {
+        var c = cands.filter(function (x) { return String(x.id) === el.dataset.id; })[0];
+        if (c && ST.parsed) {
+          ST.parsed.brand = c.brand;
+          ST.parsed.brandId = c.id;
+          ST.parsed.ambiguous = false;
+          if (!ST.parsed.filters) ST.parsed.filters = { label: '全部时间', platforms: [] };
+        }
+        run({ taskId: +el.dataset.id, fromPick: true });
+      };
+    });
+  }
+
+  /* 取数失败：按约定不自动降级，给出明确按钮 */
+  function paintCollectError(e, taskId) {
+    var box = $('agout');
+    box.innerHTML = '<div class="card ag-err"><div class="card-head"><div><h3>实时取数失败</h3>' +
+      '<p>' + esc(e.message) + '</p></div></div>' +
+      '<div class="ag-err-actions">' +
+      '<button class="btn" id="agretry">重试</button>' +
+      '<button class="btn primary" id="agsnap">改用站内快照继续</button>' +
+      '</div><p class="ag-tip">站内快照采集于 2026-12-11，报告会标注为非实时数据。</p></div>';
+    $('agretry').onclick = function () { run({ taskId: taskId }); };
+    $('agsnap').onclick = function () {
+      saveCfg({ mode: 'snapshot' });
+      App.toast('已切换为站内快照模式');
+      run({ taskId: taskId });
+    };
+  }
+
+  /* 任务存在但没有任何样本 */
+  function paintNoData(taskId) {
+    var box = $('agout');
+    box.innerHTML = '<div class="card ag-err"><div class="card-head"><div><h3>该项目没有可用数据</h3>' +
+      '<p>' + esc(ST.err) + '</p></div></div>' +
+      '<div class="ag-err-actions">' +
+      '<button class="btn" id="agother">换个品牌</button>' +
+      '<button class="btn primary" id="agsnap">改用站内快照继续</button>' +
+      '</div><p class="ag-tip">站内快照采集于 2026-12-11；同样没有样本的项目在快照里也会显示为空。</p></div>';
+    var o = $('agother');
+    if (o) o.onclick = function () { reset(); };
+    var s = $('agsnap');
+    if (s) s.onclick = function () {
+      saveCfg({ mode: 'snapshot' });
+      App.toast('已切换为站内快照模式');
+      run({ taskId: taskId });
+    };
+  }
+
+  function paintError() {
+    var kinds = {
+      nokey: { t: '还没有配置模型', d: '纯前端模式填 DeepSeek Key，或启动本地代理。', act: '去设置' },
+      auth: { t: '鉴权失败', d: 'Key 无效或已过期；代理模式下请检查及木账号密码。', act: '去设置' },
+      quota: { t: '额度不足', d: 'DeepSeek 账户余额不足。', act: '去设置' },
+      timeout: { t: '调用超时', d: '推理模型耗时较长，可重试或改用 deepseek-chat。', act: '重试' },
+      json: { t: '返回格式异常', d: '模型没有按 JSON 输出。原文已保留，可展开查看后重试。', act: '重试' },
+      proxy: { t: '连不上代理', d: ST.err, act: '去设置' },
+      collect: { t: '取数失败', d: ST.err, act: '重试' },
+      nodata: { t: '该项目没有可用数据', d: ST.err, act: '重新输入' },
+      nobrand: { t: '没识别到品牌', d: ST.err, act: '重新输入' },
+      unknown: { t: '分析失败', d: ST.err, act: '重试' }
+    };
+    var k = kinds[ST.errKind] || kinds.unknown;
+    var box = $('agout');
+    box.innerHTML = '<div class="card ag-err"><div class="card-head"><div><h3>' + esc(k.t) + '</h3>' +
+      '<p>' + esc(k.d || '') + '</p></div></div>' +
+      '<div class="ag-err-actions"><button class="btn primary" id="agerract">' + esc(k.act) + '</button>' +
+      (ST.raw ? '<button class="btn" id="agraw">查看模型原文</button>' : '') + '</div>' +
+      (ST.raw ? '<pre class="ag-raw" id="agrawbox" hidden>' + esc(ST.raw.slice(0, 4000)) + '</pre>' : '') +
+      '</div>';
+    var b = $('agerract');
+    if (b) b.onclick = function () {
+      if (k.act === '去设置') return openSettings();
+      if (k.act === '重新输入') return reset();
+      run({ text: ST.parsed ? ST.parsed.raw : $('agq').value, taskId: ST.parsed ? null : ST.taskId });
+    };
+    var rb = $('agraw');
+    if (rb) rb.onclick = function () { var x = $('agrawbox'); x.hidden = !x.hidden; };
+  }
+
+  /* ---------------- 渲染：报告 ---------------- */
+  function evChips(ids) {
+    if (!ids || !ids.length) return '<span class="ev-none" title="该结论没有标注依据">未标注依据</span>';
+    return ids.map(function (id) {
+      var f = (ST.E && ST.E.facts.filter(function (x) { return x.id === id; })[0]);
+      var tip = f ? (f.label + '：' + f.value + '（' + f.src + '）') : '证据表中不存在该编号';
+      return '<span class="ev-chip' + (f ? '' : ' bad') + '" data-ev="' + esc(id) + '" title="' + esc(tip) + '">' + esc(id) + '</span>';
+    }).join('');
+  }
+
+  function paintReport() {
+    var E = ST.E, r = ST.report, v = ST.vres;
+    var m = E.meta;
+    var d = E.derived;
+    var winLabel = E.win ? S.dateLabel(E.win) : '整段监测窗口';
+    var srcBadge = m.mode === 'live'
+      ? '<span class="tag green">实时数据</span>'
+      : '<span class="tag amber">站内快照 2026-12-11</span>';
+    if (cfg().stub) srcBadge += '<span class="tag red">本地桩·未调用模型</span>';
+
+    var visF = E.facts.filter(function (f) { return f.label === 'AI 可见度'; })[0] || {};
+    var rankF = E.facts.filter(function (f) { return f.label === '平均排名'; })[0] || {};
+    var peerF = E.facts.filter(function (f) { return /同品类均值/.test(f.label); })[0] || {};
+    var slopeTxt = d.slope == null ? '数据不足' : (d.slope > 0 ? '上升 ' : (d.slope < 0 ? '下滑 ' : '平稳 ')) + (d.slope * 100).toFixed(2) + 'pp/日';
+
+    var html = '';
+
+    /* 顶部信息条 */
+    html += '<div class="card ag-meta">' +
+      '<div class="ag-meta-main"><b>' + esc(m.brand) + '</b><span>' + esc(m.name) + '</span>' +
+      '<span class="tag grey">' + esc(m.cat) + '</span>' + srcBadge + '</div>' +
+      '<div class="ag-meta-sub">监测窗口 ' + esc(m.window || '—') + ' ｜ 输出时间长度 ' + esc(winLabel) +
+      (E.win ? '（' + E.win.f + ' ~ ' + E.win.t + '）' : '') +
+      ' ｜ 模型 ' + esc(cfg().stub ? '本地桩' : (cfg().model || '—')) + ' ｜ 生成于 ' + md() + '</div>' +
+      '<div class="ag-meta-actions"><button class="btn sm" id="agexp">导出 Markdown</button>' +
+      '<button class="btn sm" id="agprint">打印 / PDF</button>' +
+      '<button class="btn sm ghost" id="agev">证据表（' + E.facts.length + '）</button></div></div>';
+
+    /* 校验条 */
+    if (v) {
+      if (v.issues.length) {
+        html += '<div class="notice ag-vb warn"><b>校验发现 ' + v.issues.length + ' 处待核</b>' +
+          '<ul>' + v.issues.slice(0, 6).map(function (x) { return '<li>' + esc(x.msg) + '</li>'; }).join('') + '</ul>' +
+          '<p class="ag-tip">报告照常展示，但上述数字/引用未在证据表中找到对应项，请勿直接对外引用。</p></div>';
+      } else {
+        html += '<div class="notice ag-vb ok"><b>校验通过</b>：' + v.count.facts + ' 条证据、' + v.count.cited +
+          ' 处引用，报告中的百分比 / pp / 排名均能在证据表中找到对应数值。</div>';
+      }
+    }
+
+    /* 01 概况 */
+    html += sec('01', '品牌概况', 'Brand Overview',
+      '<p class="ag-p">' + fmtText(r.overview) + '</p>' +
+      '<div class="ag-facts">' +
+      kv('项目', m.name) + kv('品类', m.cat) + kv('监测窗口', m.window || '—') +
+      kv('平台', (m.platforms || []).join('、') || '—') + kv('数据来源', m.sourceTag) +
+      '</div>');
+
+    /* 02 指标 */
+    var kpis = [
+      ['AI 可见度', visF.value || '—', ''],
+      ['平均排名', rankF.value || '—', ''],
+      ['品类均值', peerF.value || '无可比样本', ''],
+      ['趋势', slopeTxt, '']
+    ];
+    html += sec('02', '关键指标', 'Key Metrics',
+      '<div class="ag-kpis">' + kpis.map(function (k) {
+        return '<div class="ag-kpi"><div class="lb">' + esc(k[0]) + '</div><div class="vl">' + esc(k[1]) + '</div></div>';
+      }).join('') + '</div>' +
+      '<table class="tbl ag-tbl"><thead><tr><th style="width:26%">指标</th><th style="width:34%">数值</th><th>依据</th></tr></thead><tbody>' +
+      (r.metrics || []).map(function (x) {
+        return '<tr><td>' + esc(x.label) + '</td><td><b>' + esc(x.value) + '</b></td><td>' + evChips(x.evidence) + '</td></tr>';
+      }).join('') + '</tbody></table>');
+
+    /* 03 趋势 */
+    var pts = (E.N.trends || {}).vis || [];
+    if (E.win) pts = pts.filter(function (p) { return p.d >= E.win.f && p.d <= E.win.t; });
+    html += sec('03', '趋势变化', 'Trend',
+      '<p class="ag-p">' + fmtText((r.trend || {}).summary) + ' ' + evChips((r.trend || {}).evidence) + '</p>' +
+      '<div class="ag-chart" id="agtrend"></div>' +
+      '<div class="ag-legend"><span><i style="background:#2b6cf0"></i>AI 可见度</span>' +
+      '<span class="ag-tip2">' + (E.win ? '已按 ' + winLabel + ' 截取' : '整段监测窗口') + '，共 ' + pts.length + ' 个采样点</span></div>');
+
+    /* 04 风险
+     * 模型被要求「规则结论必须全部出现在 risks」里，于是很容易和上面的规则卡重复。
+     * 这里做一次去重：模型卡如果只是复述某条规则，就只留规则卡（它带规则徽标与证据）。 */
+    var ruleHtml = (ST.findings || []).map(function (f) {
+      return '<div class="ag-risk ' + f.level + '"><span class="bd">规则</span>' +
+        '<div class="tx"><b>' + esc(f.text) + '</b><div class="ev">' + evChips(f.ev) + '</div></div></div>';
+    }).join('');
+    var same = function (a, b) {
+      var n = function (s) { return String(s || '').replace(/[\s，。、；：（）()「」“”"']/g, '').slice(0, 14); };
+      var x = n(a), y = n(b);
+      return !!x && !!y && (x === y || x.indexOf(y) === 0 || y.indexOf(x) === 0);
+    };
+    var modelHtml = (r.risks || []).filter(function (x) {
+      return !(ST.findings || []).some(function (f) { return same(x.title, f.text) || same(x.detail, f.text); });
+    }).map(function (x) {
+      return '<div class="ag-risk ' + (x.severity || 'mid') + '"><span class="bd">模型</span>' +
+        '<div class="tx"><b>' + esc(x.title) + '</b><p>' + fmtText(x.detail) + '</p><div class="ev">' + evChips(x.evidence) + '</div></div></div>';
+    }).join('');
+    html += sec('04', '异常与风险点', 'Risks',
+      (ruleHtml + modelHtml) || '<p class="ag-p">未触发规则异常，模型也未给出风险项。</p>');
+
+    /* 05 原因 */
+    html += sec('05', '原因研判', 'Causes',
+      (r.causes || []).map(function (x, i) {
+        return '<div class="ag-cause"><span class="no">' + (i + 1) + '</span><div class="tx">' +
+          '<b>' + fmtText(x.point) + '</b><p>依据：' + fmtText(x.basis) + '</p><div class="ev">' + evChips(x.evidence) + '</div></div></div>';
+      }).join('') || '<p class="ag-p">模型未给出归因。</p>');
+
+    /* 06 建议 */
+    html += sec('06', '改进建议', 'Actions',
+      (r.actions || []).map(function (x, i) {
+        return '<div class="ag-act"><span class="no">' + (i + 1) + '</span><div class="tx">' +
+          '<b>' + fmtText(x.action) + '</b><p>' + fmtText(x.why) + '</p>' +
+          '<div class="ag-tags"><span class="tag blue">' + esc(x.owner || '—') + '</span>' +
+          '<span class="tag grey">' + esc(x.horizon || '—') + '</span>' + evChips(x.evidence) + '</div>' +
+          '</div></div>';
+      }).join('') || '<p class="ag-p">模型未给出建议。</p>');
+
+    /* 证据表 */
+    html += '<div class="card ag-evcard" id="agevbox"><div class="card-head"><div><h3>数据来源与证据表</h3>' +
+      '<p>' + esc(m.sourceTag) + ' ｜ 报告中的 E 编号对应下表，点击报告中任意编号可定位到行</p></div></div>' +
+      '<div class="tbl-scroll"><table class="tbl ag-tbl"><thead><tr><th style="width:8%">编号</th><th style="width:22%">事实</th>' +
+      '<th style="width:30%">数值</th><th style="width:22%">来源</th><th>口径</th></tr></thead><tbody>' +
+      E.facts.map(function (f) {
+        return '<tr id="ev-' + f.id + '"><td><b>' + f.id + '</b></td><td>' + esc(f.label) + '</td>' +
+          '<td>' + esc(f.value) + '</td><td class="src">' + esc(f.src) + '</td><td class="src">' + esc(f.scope || '—') + '</td></tr>';
+      }).join('') + '</tbody></table></div></div>';
+
+    $('agout').innerHTML = html;
+
+    /* 图表 */
+    if (window.Chart && pts.length) {
+      Chart.line($('agtrend'), {
+        h: 190, zero: true,
+        series: [{
+          name: 'AI 可见度', color: '#2b6cf0',
+          points: pts.map(function (p) { return { x: p.d, y: p.v }; })
+        }],
+        yFmt: function (v) { return (v * 100).toFixed(0) + '%'; },
+        xFmt: function (d2) { return String(d2).slice(5); }
+      });
+    } else if ($('agtrend')) {
+      $('agtrend').innerHTML = '<div class="empty"><b>无趋势数据</b>该项目在所选区间内没有采样点</div>';
+    }
+
+    /* 证据跳转 */
+    document.querySelectorAll('#agout .ev-chip').forEach(function (el) {
+      el.onclick = function () {
+        var id = el.dataset.ev;
+        var row = document.getElementById('ev-' + id);
+        if (!row) { App.toast('证据表中没有 ' + id); return; }
+        row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        row.classList.remove('hl'); void row.offsetWidth; row.classList.add('hl');
+      };
+    });
+    $('agev').onclick = function () { $('agevbox').scrollIntoView({ behavior: 'smooth', block: 'start' }); };
+    $('agexp').onclick = function () {
+      dl(A.markdown(r, E, ST.digest, v), (m.brand || 'brand') + '-AI分析报告.md', 'text/markdown');
+    };
+    $('agprint').onclick = function () { window.print(); };
+  }
+
+  function sec(no, cn, en, body) {
+    return '<div class="card ag-sec"><div class="ag-sec-head"><span class="no">' + no + '</span>' +
+      '<h3>' + cn + '</h3><span class="en">' + en + '</span></div>' + (body || '') + '</div>';
+  }
+  function kv(k, v) {
+    return '<div class="ag-kv"><span>' + esc(k) + '</span><b>' + esc(v) + '</b></div>';
+  }
+  function fmtText(s) {
+    if (!s) return '—';
+    var t = esc(s);
+    return t.replace(/E\d{2}/g, function (id) {
+      return '<span class="ev-chip" data-ev="' + id + '">' + id + '</span>';
+    }).replace(/\n/g, '<br>');
+  }
+
+  function dl(text, name, mime) {
+    var b = new Blob([text], { type: (mime || 'text/plain') + ';charset=utf-8' });
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(b);
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1200);
+  }
+
+  /* ---------------- 设置面板 ---------------- */
+  function openSettings() {
+    var c = cfg();
+    var wrap = App.modal('Agent 设置', '' +
+      '<div class="ag-form">' +
+      '<label>运行模式</label>' +
+      '<div class="seg" id="agmode"><button data-m="auto" class="' + (c.mode === 'auto' ? 'on' : '') + '">自动</button>' +
+      '<button data-m="proxy" class="' + (c.mode === 'proxy' ? 'on' : '') + '">代理（实时）</button>' +
+      '<button data-m="snapshot" class="' + (c.mode === 'snapshot' ? 'on' : '') + '">纯前端（快照）</button></div>' +
+      '<p class="ag-tip">自动：能连上代理就走实时，否则用站内快照。</p>' +
+
+      '<label>代理地址</label>' +
+      '<input id="agproxy" class="ag-in" value="' + esc(c.proxy) + '" placeholder="http://127.0.0.1:8787">' +
+
+      '<label>DeepSeek API Key（纯前端模式）</label>' +
+      '<input id="agkey" class="ag-in" type="password" value="' + esc(c.key) + '" placeholder="sk-...">' +
+      '<p class="ag-tip">只存在本机 localStorage，不会写入仓库；代理模式下 Key 放服务端 .env，这里留空。</p>' +
+
+      '<label>模型</label>' +
+      '<div class="seg" id="agmodel"><button data-v="deepseek-reasoner" class="' + (c.model === 'deepseek-reasoner' ? 'on' : '') + '">deepseek-reasoner</button>' +
+      '<button data-v="deepseek-chat" class="' + (c.model === 'deepseek-chat' ? 'on' : '') + '">deepseek-chat</button></div>' +
+
+      '<label class="ag-check"><input type="checkbox" id="agstub"' + (c.stub ? ' checked' : '') + '> 本地桩（仅调试界面，不调用模型）</label>' +
+      '</div>' +
+      '<div class="ag-form-act"><button class="btn" id="agtest">测试代理</button>' +
+      '<button class="btn primary" id="agsave">保存</button></div>' +
+      '<div id="agtestout" class="ag-tip"></div>');
+
+    var mode = c.mode, model = c.model;
+    document.querySelectorAll('#agmode button').forEach(function (b) {
+      b.onclick = function () {
+        mode = b.dataset.m;
+        document.querySelectorAll('#agmode button').forEach(function (x) { x.classList.remove('on'); });
+        b.classList.add('on');
+      };
+    });
+    document.querySelectorAll('#agmodel button').forEach(function (b) {
+      b.onclick = function () {
+        model = b.dataset.v;
+        document.querySelectorAll('#agmodel button').forEach(function (x) { x.classList.remove('on'); });
+        b.classList.add('on');
+      };
+    });
+    $('agtest').onclick = function () {
+      var base = $('agproxy').value.replace(/\/$/, '');
+      $('agtestout').textContent = '正在连接 ' + base + ' …';
+      fetch(base + '/api/health').then(function (r) { return r.json(); }).then(function (j) {
+        $('agtestout').innerHTML = '代理可用：模式 ' + esc(j.mode || '—') + '，模型 ' + esc(j.model || '—') +
+          '，Key ' + (j.hasKey ? '已配置' : '未配置') + '，及木登录 ' + (j.login ? '正常' : '需检查');
+      }).catch(function () {
+        $('agtestout').textContent = '连不上代理：确认已运行 node server/index.js，且端口一致。';
+      });
+    };
+    $('agsave').onclick = function () {
+      saveCfg({
+        mode: mode,
+        proxy: $('agproxy').value.trim(),
+        key: $('agkey').value.trim(),
+        model: model,
+        stub: $('agstub').checked
+      });
+      App.toast('已保存');
+      if (wrap && wrap.remove) wrap.remove();
+    };
+  }
+
+  /* 窗口变化：只重绘已完成的报告（ST 里存着证据与模型输出），不动输入与步骤 */
+  function onResize() {
+    if (ST.phase === 'done' && ST.E && ST.report) paintReport();
+  }
+
+  window.ViewAgent = { render: render, onResize: onResize };
+})();

@@ -1,0 +1,4 @@
+# 本地凭证，永不入库
+server/.env
+node_modules/
+*.log
