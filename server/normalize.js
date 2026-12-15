@@ -13,9 +13,10 @@ const PLAT_ORDER = ['DeepSeek', '豆包', '通义千问', '元宝', '文心一�
 function r4(x) { return x == null || isNaN(x) ? null : Math.round(Number(x) * 1e4) / 1e4; }
 function cn(code) { return PLAT_CN[code] || code || ''; }
 
-/* 原始序列 [{date,value,answerCnt}] → [{d,v,n}]；answerCnt=0 表示当天没采到样本，v 置 null */
+/* 原始序列 [{date,value,answerCnt}] → [{d,v,n}]；answerCnt=0 表示当天没采到样本，v 置 null。
+ * v1.6 起默认不再抽稀：分析过程要做周度加权、达标缺口（每条回答 ≈ 1/n 个百分点）与连续达标，
+ * 抽到 40 点会悄悄丢日期（46 天 → 丢 6 天）。只有显式传 cap 才抽样。 */
 function thin(trends, cap) {
-  cap = cap || 40;
   const t = [];
   (trends || []).forEach(function (p) {
     const d = p.date || p.d;
@@ -26,7 +27,7 @@ function thin(trends, cap) {
     if (n === 0) v = null;
     if (d) t.push({ d: String(d).slice(0, 10), v: r4(v), n: n });
   });
-  if (t.length <= cap) return t;
+  if (!cap || t.length <= cap || cap < 2) return t;
   const step = (t.length - 1) / (cap - 1);
   const idx = {};
   for (let i = 0; i < cap; i++) idx[Math.round(i * step)] = 1;
@@ -114,6 +115,23 @@ function build(raw, taskId) {
   const level = ((cp.platformLevel) || []).map(function (c) {
     return { name: c.citationPlatformLevel, pct: r4(c.contributionRate) };
   });
+  const levelDetail = ((cp.platformLevelDetail) || []).map(function (l) {
+    return {
+      name: l.citationPlatformLevel,
+      pct: null,
+      tops: (l.topPlatforms || []).map(function (x) {
+        return { name: x.platformName || x.name || '', pct: r4(x.contributionRate) };
+      })
+    };
+  });
+  /* 高引用内容：接口 pageSize=20，pagination.total 为榜内总量（最多 100）
+     字段与站内快照 detail.cite.top 对齐：{title, url, media, n} */
+  const ct = raw.ct || {};
+  const top = (ct.topContent || []).map(function (x) {
+    return { title: x.title || '', url: x.contentUrl || '', media: x.mediaPlatform || '', n: x.citationCount || 0 };
+  });
+  const pg = ct.pagination || null;
+  const topMeta = pg ? { total: pg.total, page: pg.page, size: pg.size } : null;
 
   /* 问答格子数 + 派生指标 */
   let cells = 0;
@@ -178,7 +196,7 @@ function build(raw, taskId) {
     comp: comp,
     compTrends: null,
     trends: trends,
-    cite: { rate: rate, level: level },
+    cite: { rate: rate, level: level, levelDetail: levelDetail, top: top, topMeta: topMeta },
     qa: { cells: cells, ans: [] },
     ai: null,
     sources: [

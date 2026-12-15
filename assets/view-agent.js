@@ -7,7 +7,7 @@
     phase: 'idle',
     err: null, errKind: '',
     parsed: null, taskId: null, N: null, E: null,
-    digest: null, report: null, vres: null, findings: [],
+    digest: null, report: null, vres: null, findings: [], proc: null,
     steps: [], started: 0, abort: null, note: ''
   };
   var FILTERS = { days: null, range: null, platforms: [] };
@@ -27,7 +27,7 @@
     /* 如果页面本身就是本地代理托管的（node server/index.js 会在 8787 同时托管前端），
        默认就把代理指向当前源，本地开箱即用；线上静态页则留空，走站内快照。 */
     var local = /^(127\.0\.0\.1|localhost|\[::1\])$/.test(location.hostname) ? location.origin : '';
-    var d = { mode: 'auto', proxy: local, model: '', key: '', base: '', stub: false };
+    var d = { mode: 'auto', proxy: local, model: '', key: '', base: '', stub: false, target: 65 };
     try {
       var s = JSON.parse(localStorage.getItem(CFG_KEY) || '{}');
       for (var k in s) if (s[k] !== undefined) d[k] = s[k];
@@ -231,7 +231,7 @@
   /* 本地桩：只用于界面自测，界面上会明确标注「未调用模型」 */
   function stubLLM(messages, opt) {
     var sys = messages[0] && messages[0].content || '';
-    var isDigest = /摘要/.test(sys);
+    var isDigest = /只做归纳/.test(sys);
     return new Promise(function (res) {
       setTimeout(function () {
         if (isDigest) {
@@ -277,10 +277,10 @@
   }
 
   /* 平台切片时给模型的额外口径约束：哪些数是被切过的，哪些仍是全平台 */
-  function platRule(E) {
+  function platRule(E, no) {
     var sel = (E && E.derived && E.derived.platSel) || [];
     if (!sel.length) return '';
-    return '\n7) 本次是平台切片：只统计「' + sel.join('、') + '」。可见度、首位/Top3 提及率、命中率、零可见问题、跨平台一致性都按该平台重算，' +
+    return '\n' + (no || 7) + ') 本次是平台切片：只统计「' + sel.join('、') + '」。可见度、首位/Top3 提及率、命中率、零可见问题、跨平台一致性都按该平台重算，' +
       '可以当作该平台的表现直接引用；但趋势斜率、平均排名、竞品得分、健康分、引用与信源结构仍是全平台口径，' +
       '写到这些数字时必须带「全平台」字样，不能让人误读成单平台值。';
   }
@@ -305,9 +305,41 @@
     return [{ role: 'system', content: sys }, { role: 'user', content: user }];
   }
 
-  function stage2Messages(E, digest) {
+  /* 把规则引擎的分析过程结论（确定性演算）压成可引用的编号清单，
+     模型在 risks / causes / actions 里可以直接写「见 D1」「对应 A2」「按 P1」，但数值不得改写 */
+  function procBrief(P) {
+    if (!P) return '（分析过程未生成）';
+    var L = [];
+    L.push('口径：目标线 ' + P.tgtTxt + '；窗口 ' + (P.window ? P.window.f + ' ~ ' + P.window.t + '（' + P.window.days + ' 天）' : (P.scope || '—')));
+    (P.steps || []).forEach(function (s) {
+      L.push('步骤' + s.no + ' ' + s.title + '（' + s.k + '）：' + (s.judge || '—'));
+    });
+    if ((P.dx || []).length) {
+      L.push('【问题诊断】编号｜级别｜标题｜实测证据｜证据编号');
+      P.dx.forEach(function (x) { L.push(x.id + '｜' + (x.levelTxt || x.level) + '｜' + x.title + '｜' + x.evid + '｜' + (x.ev || []).join(' ')); });
+    }
+    if ((P.causes || []).length) {
+      L.push('【原因分析】编号｜性质｜标题｜说明｜证据编号');
+      P.causes.forEach(function (x) { L.push(x.id + '｜' + (x.tag || '—') + '｜' + x.title + '｜' + x.body + '｜' + (x.ev || []).join(' ')); });
+    }
+    if ((P.hyps || []).length) {
+      L.push('【待验证假设】编号｜假设｜线索｜为何不能定论｜如何验证');
+      P.hyps.forEach(function (x) { L.push(x.id + '｜' + x.title + '｜' + x.clue + '｜' + x.why + '｜' + x.how); });
+    }
+    if ((P.acts || []).length) {
+      L.push('【可执行建议】编号｜优先级｜动作｜做法｜验证指标｜关联诊断｜证据编号');
+      P.acts.forEach(function (x) { L.push(x.id + '｜' + x.pri + '｜' + x.action + '｜' + x.detail + '｜' + x.verify + '｜' + (x.dx || []).join(' ') + '｜' + (x.ev || []).join(' ')); });
+    }
+    if ((P.gaps || []).length) {
+      L.push('【数据缺口】状态｜项目｜说明');
+      P.gaps.forEach(function (g) { L.push('[' + g.status + ']｜' + g.item + '｜' + g.text); });
+    }
+    return L.join('\n');
+  }
+
+  function stage2Messages(E, digest, proc) {
     var findings = E.findings || ST.findings || [];
-    var sys = '你是资深品牌策略分析师。你要基于「证据清单」和「摘要」写一份中文品牌分析报告，输出严格 JSON。\n' +
+    var sys = '你是资深品牌策略分析师。你要基于「证据清单」「规则引擎的分析过程结论」和「摘要」写一份中文品牌分析报告，输出严格 JSON。\n' +
       '硬性规则：\n' +
       '1) 任何数字都必须来自证据清单，逐字使用，不得自行计算新数字、不得四舍五入到清单外的值；' +
       '证据里是 51.2% 就写 51.2%，不要写成 50% 或「近一半」；证据不足就写「数据不足」，不要编。\n' +
@@ -315,21 +347,25 @@
       '3) 规则引擎已判定的异常（ruleFindings）必须全部出现在 risks 中，可以补充解释但不能遗漏、不能改写其数值。\n' +
       '4) 结论要落到「可见度/排名/平台差异/问题结构/信源结构/竞品」这些可核查的维度上，避免空话。\n' +
       '5) 只输出 JSON，不要写任何解释、不要加代码块标记。\n' +
-      '6) 简洁优先：每条说明控制在一句话内，避免把证据原样复述成长段。' +
-      platRule(E);
+      '6) 简洁优先：每条说明控制在一句话内，避免把证据原样复述成长段。\n' +
+      '7) 规则引擎已经完成「分析过程」（步骤判断 + 问题诊断 D1… + 原因分析 A1… + 待验证假设 H1… + 可执行建议 P1…），' +
+      '并在用户消息里给出编号清单。你可以在 risks / causes / actions 正文里引用这些编号（如「见 D1」「对应 A2」「按 P1」），' +
+      '引用时数值必须与清单一致；不得改写编号含义、不得编造清单里没有的编号或结论。' +
+      platRule(E, 8);
     var user = [
       '## 证据清单', factLines(E),
       '\n## 摘要（上一步）', JSON.stringify(digest || {}, null, 1),
       '\n## 规则引擎判定（必须全部进入 risks）',
       findings.map(function (f, i) { return 'R' + (i + 1) + ' [' + f.level + '] ' + f.text + ' 证据：' + (f.ev || []).join(' '); }).join('\n') || '无',
+      '\n## 分析过程结论（规则引擎确定性演算，已编号，可直接引用）', procBrief(proc),
       '\n## 输出 JSON 结构',
       '{\n' +
       ' "overview": "品牌概况：定位、监测范围、整体位置（120–200 字）",\n' +
       ' "metrics": [{"label":"指标名","value":"数值（照抄证据）","evidence":["E02"]}],\n' +
       ' "trend": {"summary":"趋势变化描述，含斜率与波动","evidence":["E11"]},\n' +
-      ' "risks": [{"title":"风险点标题","severity":"high|mid|low","detail":"说明","evidence":["E12"]}],\n' +
-      ' "causes": [{"point":"原因研判结论","basis":"依据什么事实推出","evidence":["E03"]}],\n' +
-      ' "actions": [{"action":"具体动作","why":"为什么","owner":"内容|投放|产品|公关","horizon":"7天|30天|90天","evidence":["E03"]}]\n' +
+      ' "risks": [{"title":"风险点标题","severity":"high|mid|low","detail":"说明（可引用 D1）","evidence":["E12"]}],\n' +
+      ' "causes": [{"point":"原因研判结论（可引用 A2 / H1）","basis":"依据什么事实推出","evidence":["E03"]}],\n' +
+      ' "actions": [{"action":"具体动作（可关联 P1 / D1）","why":"为什么","owner":"内容|投放|产品|公关","horizon":"7天|30天|90天","evidence":["E03"]}]\n' +
       '}\n' +
       'metrics 给 4–6 条；risks 2–5 条；causes 2–4 条；actions 3–5 条。'
     ].join('\n');
@@ -339,7 +375,7 @@
   /* ---------------- 主流程 ---------------- */
   function reset(keepInput) {
     ST.phase = 'idle'; ST.err = null; ST.errKind = '';
-    ST.N = null; ST.E = null; ST.digest = null; ST.report = null; ST.vres = null; ST.findings = [];
+    ST.N = null; ST.E = null; ST.digest = null; ST.report = null; ST.vres = null; ST.findings = []; ST.proc = null;
     ST.steps = []; ST.note = ''; ST.raw = null;
     if (!keepInput) ST.parsed = null;
     paintSteps();
@@ -425,7 +461,7 @@
       });
     });
 
-    /* 3. 证据 + 规则 */
+    /* 3. 证据 + 规则 + 分析过程（规则引擎确定性演算） */
     chain = chain.then(function (N) {
       ST.N = N;
       var E = A.evidence(N, { days: FILTERS.days, range: FILTERS.range, platforms: FILTERS.platforms || [] });
@@ -433,9 +469,21 @@
         E.N.platStats = N.platStats.filter(function (p) { return FILTERS.platforms.indexOf(p.p) >= 0; });
       }
       ST.E = E;
+      begin('evidence', '构建证据链');
       ST.findings = A.anomalies(E);
       E.findings = ST.findings;
-      begin('evidence', '构建证据链');
+      begin('process', '分析过程演算');
+      var tg = +cfg().target;
+      if (!(tg > 0 && tg < 100)) tg = 65;
+      try {
+        ST.proc = A.process(N, E, { target: tg / 100 });
+        E.process = ST.proc;
+        end('process', 'done', ST.proc.steps.length + ' 步 · D' + ST.proc.dx.length + ' / A' + ST.proc.causes.length +
+          ' / H' + ST.proc.hyps.length + ' / P' + ST.proc.acts.length);
+      } catch (e) {
+        ST.proc = null;
+        end('process', 'fail', e && e.message || '演算失败');
+      }
       end('evidence', 'done', E.facts.length + ' 条证据');
       return E;
     });
@@ -466,7 +514,7 @@
       ST.phase = 'analyzing';
       begin('analyze', '模型研判');
       var buf = 0;
-      return llm(stage2Messages(ctx.E, ctx.digest), {
+      return llm(stage2Messages(ctx.E, ctx.digest, ST.proc), {
         json: true, maxTokens: 14000,
         onDelta: function (d) {
           if (d.delta) { buf += d.delta.length; var p = $('agstream'); if (p) p.textContent = '已生成 ' + buf + ' 字'; }
@@ -555,7 +603,7 @@
 
     root.innerHTML =
       '<div class="page-head fade ag-head"><div><h1>Agent 品牌分析</h1>' +
-      '<p>点选品牌监控项，或用一句话描述要查的品牌；自动取该项目全部数据 → 模型摘要与研判 → 带证据编号的结构化报告。</p></div>' +
+      '<p>点选品牌监控项，或用一句话描述要查的品牌；自动取全量数据 → 规则引擎 8 步分析过程（周度 / 达标结构 / 星期效应 / 条件概率 / 信源 / 平台 / 强弱题 / 交叉验证）→ 模型摘要与研判 → 带证据编号的结构化报告。</p></div>' +
       '<div class="head-actions"><button class="btn" id="agset">设置</button>' +
       '<button class="btn" id="agreset">重新分析</button></div></div>' +
 
@@ -745,8 +793,12 @@
   }
 
   /* ---------------- 渲染：报告 ---------------- */
-  function evChips(ids) {
-    if (!ids || !ids.length) return '<span class="ev-none" title="该结论没有标注依据">未标注依据</span>';
+  function evChips(ids, emptyTxt) {
+    if (!ids || !ids.length) {
+      var et = emptyTxt || '未标注依据';
+      var tip0 = emptyTxt === '—' ? '规则引擎直接推导，无单一证据编号' : '该结论没有标注依据';
+      return '<span class="ev-none" title="' + tip0 + '">' + esc(et) + '</span>';
+    }
     return ids.map(function (id) {
       var f = (ST.E && ST.E.facts.filter(function (x) { return x.id === id; })[0]);
       var tip = f ? (f.label + '：' + f.value + '（' + f.src + '）') : '证据表中不存在该编号';
@@ -831,9 +883,30 @@
       '<div class="ag-legend"><span><i style="background:#2b6cf0"></i>AI 可见度</span>' +
       '<span class="ag-tip2">' + (E.win ? '已按 ' + winLabel + ' 截取' : '整段监测窗口') + '，共 ' + pts.length + ' 个采样点</span></div>');
 
-    /* 04 风险
-     * 模型被要求「规则结论必须全部出现在 risks」里，于是很容易和上面的规则卡重复。
-     * 这里做一次去重：模型卡如果只是复述某条规则，就只留规则卡（它带规则徽标与证据）。 */
+    /* ---------- 04 分析过程（规则引擎确定性演算：步骤表 / 小图 / 判断 / 证据） ---------- */
+    var P = ST.proc;
+    html += sec('04', '分析过程', 'Analysis Process', procHtml(P));
+
+    /* ---------- 05 问题诊断：确定性 D 表 + 规则异常信号 + 模型补充风险 ---------- */
+    var dxHtml = '';
+    if (P && (P.dx || []).length) {
+      dxHtml += '<div class="tbl-scroll"><table class="tbl ag-tbl ag-dxtbl"><thead><tr>' +
+        '<th style="width:6%">编号</th><th style="width:21%">诊断</th><th style="width:31%">实测证据</th>' +
+        '<th style="width:18%">影响</th><th style="width:7%">级别</th><th>依据</th></tr></thead><tbody>' +
+        P.dx.map(function (x) {
+          return '<tr id="ag-d-' + esc(x.id) + '" class="ag-hit lv-' + esc(x.level || '') + '">' +
+            '<td><b class="ag-id">' + esc(x.id) + '</b></td>' +
+            '<td><b>' + esc(x.title) + '</b>' + (x.tag ? ' <span class="tag grey">' + esc(x.tag) + '</span>' : '') + '</td>' +
+            '<td>' + esc(x.evid) + '</td>' +
+            '<td>' + esc(x.impact) + '</td>' +
+            '<td><span class="ag-lv ' + esc(x.level || '') + '">' + esc(x.levelTxt || x.level || '—') + '</span></td>' +
+            '<td>' + evChips(x.ev, '—') + '</td></tr>';
+        }).join('') + '</tbody></table></div>';
+    } else if (P) {
+      dxHtml += '<p class="ag-p">本区间未触发诊断规则。</p>';
+    }
+    /* 模型被要求「规则结论必须全部出现在 risks」里，很容易与规则卡 / D 表重复：
+       模型卡只保留不是复述规则或 D 诊断的补充项 */
     var ruleHtml = (ST.findings || []).map(function (f) {
       return '<div class="ag-risk ' + f.level + '"><span class="bd">规则</span>' +
         '<div class="tx"><b>' + esc(f.text) + '</b><div class="ev">' + evChips(f.ev) + '</div></div></div>';
@@ -843,31 +916,85 @@
       var x = n(a), y = n(b);
       return !!x && !!y && (x === y || x.indexOf(y) === 0 || y.indexOf(x) === 0);
     };
+    var dxTitles = ((P && P.dx) || []).map(function (x) { return x.title; });
     var modelHtml = (r.risks || []).filter(function (x) {
-      return !(ST.findings || []).some(function (f) { return same(x.title, f.text) || same(x.detail, f.text); });
+      return !(ST.findings || []).some(function (f) { return same(x.title, f.text) || same(x.detail, f.text); }) &&
+        !dxTitles.some(function (t) { return same(x.title, t); });
     }).map(function (x) {
       return '<div class="ag-risk ' + (x.severity || 'mid') + '"><span class="bd">模型</span>' +
         '<div class="tx"><b>' + esc(x.title) + '</b><p>' + fmtText(x.detail) + '</p><div class="ev">' + evChips(x.evidence) + '</div></div></div>';
     }).join('');
-    html += sec('04', '异常与风险点', 'Risks',
-      (ruleHtml + modelHtml) || '<p class="ag-p">未触发规则异常，模型也未给出风险项。</p>');
+    var diagExtra = '';
+    if (ruleHtml) diagExtra += '<div class="ag-subh">规则引擎异常信号</div>' + ruleHtml;
+    if (modelHtml) diagExtra += '<div class="ag-subh">模型补充风险研判</div>' + modelHtml;
+    html += sec('05', '问题诊断', 'Diagnosis',
+      dxHtml + (diagExtra || (dxHtml ? '' : '<p class="ag-p">未触发诊断规则，模型也未给出风险项。</p>')));
 
-    /* 05 原因 */
-    html += sec('05', '原因研判', 'Causes',
-      (r.causes || []).map(function (x, i) {
-        return '<div class="ag-cause"><span class="no">' + (i + 1) + '</span><div class="tx">' +
-          '<b>' + fmtText(x.point) + '</b><p>依据：' + fmtText(x.basis) + '</p><div class="ev">' + evChips(x.evidence) + '</div></div></div>';
-      }).join('') || '<p class="ag-p">模型未给出归因。</p>');
+    /* ---------- 06 原因分析：A 卡 + 模型归因 + 待验证假设 H ---------- */
+    var causeList = (P && P.causes) || [];
+    var causeHtml = causeList.length ? causeList.map(function (x) {
+      var tg = String(x.tag || '');
+      var tcls = /相关|推论|假设/.test(tg) ? 'rel' : 'obs';
+      return '<div class="ag-acard ag-hit" id="ag-a-' + esc(x.id) + '">' +
+        '<div class="ag-acard-h"><span class="ag-id">' + esc(x.id) + '</span>' +
+        '<span class="ag-atag ' + tcls + '">' + esc(tg || '—') + '</span><b>' + esc(x.title) + '</b></div>' +
+        '<p>' + esc(x.body) + '</p><div class="ev">' + evChips(x.ev, '—') + '</div></div>';
+    }).join('') : '<p class="ag-p">' + (P ? '未形成可列的归因项。' : '分析过程未生成，归因不可用。') + '</p>';
+    var modelCauses = (r.causes || []).map(function (x, i) {
+      return '<div class="ag-cause"><span class="no">' + (i + 1) + '</span><div class="tx">' +
+        '<b>' + fmtText(x.point) + '</b><p>依据：' + fmtText(x.basis) + '</p><div class="ev">' + evChips(x.evidence) + '</div></div></div>';
+    }).join('');
+    var hypHtml = (P && (P.hyps || []).length) ? '<div class="ag-subh">待验证假设（线索成立，但现有数据不能定论）</div>' +
+      '<div class="tbl-scroll"><table class="tbl ag-tbl ag-hyptbl"><thead><tr>' +
+      '<th style="width:6%">编号</th><th style="width:24%">假设</th><th style="width:24%">线索</th><th style="width:22%">为何不能定论</th><th>如何验证</th></tr></thead><tbody>' +
+      P.hyps.map(function (x) {
+        return '<tr id="ag-h-' + esc(x.id) + '" class="ag-hit"><td><b class="ag-id">' + esc(x.id) + '</b></td><td><b>' + esc(x.title) + '</b></td>' +
+          '<td>' + esc(x.clue) + '</td><td>' + esc(x.why) + '</td><td>' + esc(x.how) + '</td></tr>';
+      }).join('') + '</tbody></table></div>' : '';
+    html += sec('06', '原因分析', 'Causes', causeHtml +
+      (modelCauses ? '<div class="ag-subh">模型归因研判</div>' + modelCauses : '') + hypHtml);
 
-    /* 06 建议 */
-    html += sec('06', '改进建议', 'Actions',
-      (r.actions || []).map(function (x, i) {
-        return '<div class="ag-act"><span class="no">' + (i + 1) + '</span><div class="tx">' +
-          '<b>' + fmtText(x.action) + '</b><p>' + fmtText(x.why) + '</p>' +
-          '<div class="ag-tags"><span class="tag blue">' + esc(x.owner || '—') + '</span>' +
-          '<span class="tag grey">' + esc(x.horizon || '—') + '</span>' + evChips(x.evidence) + '</div>' +
-          '</div></div>';
-      }).join('') || '<p class="ag-p">模型未给出建议。</p>');
+    /* ---------- 07 改进建议：确定性 P 表 + 模型行动建议 ---------- */
+    var pacts = (P && P.acts) || [];
+    var pactHtml = pacts.length ? '<div class="tbl-scroll"><table class="tbl ag-tbl ag-pactbl"><thead><tr>' +
+      '<th style="width:6%">编号</th><th style="width:6%">优先级</th><th style="width:10%">时间窗</th><th style="width:16%">动作</th>' +
+      '<th style="width:26%">做法</th><th style="width:17%">验证指标</th><th style="width:6%">关联</th><th>依据</th></tr></thead><tbody>' +
+      pacts.map(function (x) {
+        return '<tr id="ag-p-' + esc(x.id) + '" class="ag-hit">' +
+          '<td><b class="ag-id">' + esc(x.id) + '</b></td>' +
+          '<td><span class="ag-pri ' + esc(String(x.pri || '').toLowerCase()) + '">' + esc(x.pri || '—') + '</span></td>' +
+          '<td>' + esc(x.horizon || '—') + '</td><td><b>' + esc(x.action) + '</b></td>' +
+          '<td>' + esc(x.detail) + '</td><td>' + esc(x.verify) + '</td>' +
+          '<td>' + ((x.dx || []).length ? x.dx.map(function (id) {
+            return '<span class="ag-ref" data-ref="' + esc(id) + '" title="定位到 ' + esc(id) + '">' + esc(id) + '</span>';
+          }).join(' ') : '—') + '</td>' +
+          '<td>' + evChips(x.ev, '—') + '</td></tr>';
+      }).join('') + '</tbody></table></div>' : '<p class="ag-p">' + (P ? '未生成建议项。' : '分析过程未生成，建议不可用。') + '</p>';
+    var modelActs = (r.actions || []).map(function (x, i) {
+      return '<div class="ag-act"><span class="no">' + (i + 1) + '</span><div class="tx">' +
+        '<b>' + fmtText(x.action) + '</b><p>' + fmtText(x.why) + '</p>' +
+        '<div class="ag-tags"><span class="tag blue">' + esc(x.owner || '—') + '</span>' +
+        '<span class="tag grey">' + esc(x.horizon || '—') + '</span>' + evChips(x.evidence) + '</div>' +
+        '</div></div>';
+    }).join('');
+    html += sec('07', '改进建议', 'Actions', pactHtml +
+      (modelActs ? '<div class="ag-subh">模型行动建议</div>' + modelActs : ''));
+
+    /* ---------- 08 缺失与口径 ---------- */
+    var gapRows = (P && P.gaps ? P.gaps.slice() : []);
+    ((ST.digest && ST.digest.dataGaps) || []).forEach(function (g) {
+      if (g && !gapRows.some(function (x) { return same(x.text, g); })) gapRows.push({ item: '模型标注', status: '模型提示', text: String(g) });
+    });
+    var gapHtml = gapRows.length ? '<div class="tbl-scroll"><table class="tbl ag-tbl ag-gaptbl"><thead><tr>' +
+      '<th style="width:16%">项目</th><th style="width:10%">状态</th><th>说明</th></tr></thead><tbody>' +
+      gapRows.map(function (g) {
+        var stt = String(g.status || '');
+        var c = stt === '缺失' ? 'bad' : (stt === '口径提示' ? 'part' : '');
+        return '<tr' + (c ? ' class="' + c + '"' : '') + '><td><b>' + esc(g.item) + '</b></td>' +
+          '<td><span class="ag-gap ' + (stt === '缺失' ? 'miss' : 'warn') + '">' + esc(stt || '—') + '</span></td>' +
+          '<td>' + esc(g.text) + '</td></tr>';
+      }).join('') + '</tbody></table></div>' : '<p class="ag-p">没有记录到数据缺失或口径限制。</p>';
+    html += sec('08', '缺失与口径', 'Data Gaps', gapHtml);
 
     /* 证据表 */
     html += '<div class="card ag-evcard" id="agevbox"><div class="card-head"><div><h3>数据来源与证据表</h3>' +
@@ -896,6 +1023,21 @@
       $('agtrend').innerHTML = '<div class="empty"><b>无趋势数据</b>该项目在所选区间内没有采样点</div>';
     }
 
+    /* 分析过程小图 */
+    drawPCharts(P);
+
+    /* D / A / H / P 编号跳转 */
+    document.querySelectorAll('#agout .ag-ref').forEach(function (el) {
+      el.onclick = function () {
+        var ref = el.dataset.ref || '';
+        var map = { D: 'ag-d-', A: 'ag-a-', H: 'ag-h-', P: 'ag-p-' };
+        var t = document.getElementById((map[ref.charAt(0)] || '') + ref);
+        if (!t) return;
+        t.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        t.classList.remove('hl'); void t.offsetWidth; t.classList.add('hl');
+      };
+    });
+
     /* 证据跳转 */
     document.querySelectorAll('#agout .ev-chip').forEach(function (el) {
       el.onclick = function () {
@@ -908,7 +1050,7 @@
     });
     $('agev').onclick = function () { $('agevbox').scrollIntoView({ behavior: 'smooth', block: 'start' }); };
     $('agexp').onclick = function () {
-      dl(A.markdown(r, E, ST.digest, v), (m.brand || 'brand') + '-AI分析报告.md', 'text/markdown');
+      dl(A.markdown(r, E, ST.digest, v, ST.proc), (m.brand || 'brand') + '-AI分析报告.md', 'text/markdown');
     };
     $('agprint').onclick = function () { window.print(); };
   }
@@ -920,12 +1062,130 @@
   function kv(k, v) {
     return '<div class="ag-kv"><span>' + esc(k) + '</span><b>' + esc(v) + '</b></div>';
   }
+
+  /* ---------------- 渲染：分析过程（规则引擎确定性演算） ---------------- */
+  function ptbl(title, cols, rows, emptyTxt) {
+    var h = title ? '<div class="ag-ptbl-t">' + esc(title) + '</div>' : '';
+    if (!rows || !rows.length) return h + '<div class="ag-pempty">' + esc(emptyTxt || '无数据') + '</div>';
+    return h + '<div class="tbl-scroll"><table class="tbl ag-tbl ag-ptbl"><thead><tr>' +
+      cols.map(function (c, i) { return '<th' + (i === 0 ? ' class="k"' : '') + '>' + esc(c) + '</th>'; }).join('') +
+      '</tr></thead><tbody>' + rows.map(function (r) {
+        var cls = r.cls ? ' class="' + esc(r.cls) + '"' : '';
+        return '<tr' + cls + '>' + (r.c || []).map(function (x, i) {
+          return '<td' + (i === 0 ? ' class="k"' : '') + '>' + esc(x) + '</td>';
+        }).join('') + '</tr>';
+      }).join('') + '</tbody></table></div>';
+  }
+
+  function pstepHtml(s) {
+    var h = '<div class="ag-pstep" id="ag-step-' + esc(s.k || '') + '">' +
+      '<div class="ag-pstep-h"><span class="ag-pstep-no">' + esc(String(s.no == null ? '' : s.no)) + '</span>' +
+      '<h4>' + esc(s.title || '') + '</h4>' +
+      ((s.miss && s.miss.length) ? '<span class="ag-miss">' + esc(s.miss.join(' · ')) + '</span>' : '') +
+      '<span class="ag-pstep-k">' + esc(s.k || '') + '</span></div>' +
+      '<div class="ag-how"><b>怎么算</b><span>' + esc(s.how || '') + '</span></div>';
+    function cbox(type) {
+      return '<div class="ag-pchart" data-chart="' + esc(type) + '"></div>';
+    }
+    if (s.tables && s.tables.length) {
+      s.tables.forEach(function (t) {
+        h += ptbl(t.title, t.cols || [], t.rows, t.empty);
+        if (t.chart) h += cbox(t.chart);
+      });
+    } else if (s.cols && s.rows) {
+      h += ptbl('', s.cols, s.rows, '');
+      if (s.chart) h += cbox(s.chart);
+    }
+    h += '<div class="ag-judge"><b>判断</b><span>' + esc(s.judge || '—') + '</span></div>' +
+      '<div class="ag-pstep-f"><span class="lb">证据</span>' + evChips(s.ev, '—') + '</div></div>';
+    return h;
+  }
+
+  function procHtml(P) {
+    if (!P) return '<p class="ag-p">分析过程本次未能生成（规则引擎演算异常），下方仍展示模型报告与证据表。</p>';
+    var d = P.derived || {};
+    var tot = d.total || {};
+    var st = d.streak || {};
+    var tiles = [
+      ['全期加权可见度', tot.days ? pct(tot.vis) : '—', tot.days ? (tot.hits + '/' + tot.n + ' 条 · ' + tot.days + ' 天') : '无趋势数据'],
+      ['达标天数', tot.days ? (tot.ok + ' / ' + tot.days) : '—', '目标线 ' + (P.tgtTxt || '—')],
+      ['最长连续达标', st.max != null ? (st.max + ' 天') : '—',
+        (st.maxRange ? String(st.maxRange).replace('~', ' ~ ') : '—') + (st.tail != null ? ' · 当前连续 ' + st.tail + ' 天' : '')],
+      ['未达标日缺口=1', d.failDays ? (d.gap1 != null ? (d.gap1 + ' / ' + d.failDays) : '—') : '—',
+        d.failDays ? ('占未达标日 ' + (d.gap1 != null ? pct(d.gap1 / d.failDays, 1) : '—') + (d.typical != null ? ' · 典型值 ' + pct(d.typical, 1) : '')) : '区间内无未达标日']
+    ];
+    var h = '<div class="ag-pmeta">' +
+      '<span class="tag blue">目标线 ' + esc(P.tgtTxt || '—') + '</span>' +
+      '<span class="tag grey">窗口 ' + esc(P.scope || '—') + (P.window && P.window.days ? '（' + P.window.days + ' 天）' : '') + '</span>' +
+      (P.scopeTag && P.scopeTag !== P.scope ? '<span class="tag amber">' + esc(String(P.scopeTag).replace(P.scope || '', '').replace(/^｜/, '')) + '</span>' : '') +
+      '<span class="ag-tip2">规则引擎对同一份证据确定性演算：先算数、再判断，每条判断都挂证据编号；D / A / H / P 编号可在正文与导出中互相引用</span></div>' +
+      '<div class="ag-kpis ag-ptiles">' + tiles.map(function (t) {
+        return '<div class="ag-kpi"><div class="lb">' + esc(t[0]) + '</div><div class="vl">' + esc(t[1]) + '</div><div class="sub">' + esc(t[2]) + '</div></div>';
+      }).join('') + '</div>';
+    (P.steps || []).forEach(function (s) { h += pstepHtml(s); });
+    return h;
+  }
+
+  /* 过程小图：周度柱（绿=达标 / 红=未达标 / 淡=首尾残周）、星期条形、信源 Top10 条形 */
+  function drawPCharts(P) {
+    if (!window.Chart || !P) return;
+    var d = P.derived || {};
+    var tgt = P.target || 0.65;
+    var boxes = document.querySelectorAll('#agout .ag-pchart[data-chart]');
+    if (!boxes.length) return;
+    boxes.forEach(function (el) {
+      var type = el.dataset.chart;
+      if (type === 'weekly') {
+        var items = (d.weeks || []).map(function (w) {
+          var v = w.vis == null ? 0 : w.vis;
+          return { label: w.label, value: v, dim: w.kind === 'pre' || w.kind === 'tail', color: v >= tgt ? '#0f9d58' : '#d93b3b' };
+        });
+        Chart.columns(el, items, {
+          h: 150,
+          yFmt: function (v) { return (v * 100).toFixed(0) + '%'; },
+          fmt: function (v) { return (v * 100).toFixed(2) + '%'; },
+          empty: '无周度序列'
+        });
+      } else if (type === 'weekday') {
+        var wd = (d.weekday || []).filter(function (w) { return w.vis != null; }).map(function (w) {
+          return { label: w.name, value: w.vis, color: w.vis >= tgt ? '#0f9d58' : '#d93b3b' };
+        });
+        Chart.bars(el, wd, {
+          max: 1,
+          fmt: function (v) { return (v * 100).toFixed(2) + '%'; },
+          empty: '无星期数据'
+        });
+      } else if (type === 'cite') {
+        var top = ((d.cite && d.cite.top) || []).slice(0, 10).map(function (x, i) {
+          return { label: x.name, value: x.pct, color: i === 0 ? '#d93b3b' : '#2b6cf0' };
+        });
+        Chart.bars(el, top, {
+          fmt: function (v) { return (v * 100).toFixed(2) + '%'; },
+          empty: '无信源数据'
+        });
+      }
+    });
+  }
+
   function fmtText(s) {
     if (!s) return '—';
     var t = esc(s);
-    return t.replace(/E\d{2}/g, function (id) {
+    t = t.replace(/E\d{2}/g, function (id) {
       return '<span class="ev-chip" data-ev="' + id + '">' + id + '</span>';
-    }).replace(/\n/g, '<br>');
+    });
+    var P = ST.proc;
+    if (P) {
+      var refs = {};
+      (P.dx || []).forEach(function (x) { refs[x.id] = 1; });
+      (P.causes || []).forEach(function (x) { refs[x.id] = 1; });
+      (P.hyps || []).forEach(function (x) { refs[x.id] = 1; });
+      (P.acts || []).forEach(function (x) { refs[x.id] = 1; });
+      t = t.replace(/([^A-Za-z0-9]|^)([DAHP][1-9])(?![0-9])/g, function (m, a, b) {
+        if (!refs[b]) return m;
+        return a + '<span class="ag-ref" data-ref="' + b + '" title="定位到 ' + b + '">' + b + '</span>';
+      });
+    }
+    return t.replace(/\n/g, '<br>');
   }
 
   function dl(text, name, mime) {
@@ -968,6 +1228,10 @@
       '<option value="qwen-3p8-flash"></option><option value="hy4-flash"></option>' +
       '</datalist>' +
 
+      '<label>达标目标线（%，用于分析过程的达标判定，默认 65）</label>' +
+      '<input id="agtarget" class="ag-in" type="number" min="1" max="99" step="1" value="' + esc(c.target == null ? 65 : c.target) + '" placeholder="65">' +
+      '<p class="ag-tip">只影响「分析过程」里的达标天数、缺口分布、薄弱星期与诊断/建议判定，不改变证据表里的原始数值；修改后需重新分析才生效。</p>' +
+
       '<label class="ag-check"><input type="checkbox" id="agstub"' + (c.stub ? ' checked' : '') + '> 本地桩（仅调试界面，不调用模型）</label>' +
       '</div>' +
       '<div class="ag-form-act"><button class="btn" id="agtest">测试代理</button>' +
@@ -995,12 +1259,15 @@
       });
     };
     $('agsave').onclick = function () {
+      var tg = parseFloat($('agtarget') && $('agtarget').value);
+      if (!(tg > 0 && tg < 100)) tg = 65;
       saveCfg({
         mode: mode,
         proxy: $('agproxy').value.trim(),
         base: $('agbase').value.trim(),
         key: $('agkey').value.trim(),
         model: $('agmodel').value.trim(),
+        target: tg,
         stub: $('agstub').checked
       });
       App.toast('已保存');
