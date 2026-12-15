@@ -493,26 +493,216 @@
   }
 
   /* ---- 优化内容追踪 ---- */
-  function paintOpt(box, t, d) {
-    var plats = (t.platforms || []);
-    box.innerHTML =
-      '<div class="card"><div class="card-head"><div><h3>自有内容资产追踪</h3>' +
-      '<p>原站页签：监测自己导入的内容被 AI 引用了多少次</p></div>' +
-      S.tag('无数据来源', 'grey') + '</div>' +
-      '<div class="notice" style="margin-bottom:14px"><div><b>这一块为什么是空的</b>：' +
-      '该页签依赖「品牌内容资产库」，需要先在原站上传并导入内容，系统才会追踪这些内容的引用次数。' +
-      '本次采集的账号内容资产库为空（默认库 0 个文件），原站该页签本身也是空态。本站不做数据编造，' +
-      '因此不用模板数字填充；下方改为用<b>已有的引用与问答数据</b>推导「内容优化机会」，' +
-      '同样可以回答「该补什么内容、补到哪」。</div></div>' +
-      '<div class="grid g4">' +
-      [['已导入内容数', '0'], ['昨日引用次数', '—'], ['总引用次数', '—'], ['覆盖 AI 平台', plats.length + ' 个']].map(function (x) {
-        return '<div class="card tight" style="box-shadow:none;border:1px solid #eef1f6">' +
-          '<div style="font-size:12px;color:#8a94a6">' + x[0] + '</div>' +
-          '<div style="font-size:22px;font-weight:700;margin-top:4px;color:#c3ccdb">' + x[1] + '</div></div>';
-      }).join('') + '</div>' +
+  /* 原站页签真实数据：/api/v1/brand-monitor/tasks/{id}/opt-contents/{overview,metrics,list}
+     快照落在 data/opt.js（window.__OPT__），按任务取 rec；rec 为空表示原站该任务未导入内容 */
+  function optDelta(d) {
+    if (!d) return '';
+    var dir = d.direction || 'FLAT';
+    var diff = d.diff;
+    if (!diff && !d.rate) return '<span style="color:#8a94a6">较前一日 持平</span>';
+    var cls = dir === 'UP' ? 'up' : (dir === 'DOWN' ? 'down' : '');
+    var arrow = dir === 'UP' ? '▲' : (dir === 'DOWN' ? '▼' : '');
+    var txt = (diff > 0 ? '+' : '') + (diff == null ? 0 : diff);
+    if (d.rate != null && isFinite(d.rate)) txt += '（' + (d.rate > 0 ? '+' : '') + (d.rate * 100).toFixed(1) + '%）';
+    return '<span class="' + cls + '">较前一日 ' + arrow + ' ' + txt + '</span>';
+  }
+
+  function optStat(label, val, unit, sub, color) {
+    return '<div class="card tight" style="box-shadow:none;border:1px solid #eef1f6">' +
+      '<div style="font-size:12px;color:#8a94a6">' + label + '</div>' +
+      '<div style="font-size:24px;font-weight:700;margin-top:4px;' + (color ? 'color:' + color : '') + '">' + val +
+      (unit ? '<small style="font-size:12px;font-weight:500;color:#8a94a6;margin-left:2px">' + unit + '</small>' : '') + '</div>' +
+      (sub ? '<div style="font-size:11px;color:#8a94a6;margin-top:4px">' + sub + '</div>' : '') + '</div>';
+  }
+
+  function optDistRows(items, max) {
+    if (!items || !items.length) return '<div class="empty" style="padding:24px 8px">窗口内暂无引用分布数据</div>';
+    var rows = items.slice(0, max || 8);
+    var rest = items.slice(max || 8);
+    if (rest.length) {
+      var c = rest.reduce(function (a, x) { return a + (x[1] || 0); }, 0);
+      var r = rest.reduce(function (a, x) { return a + (x[2] || 0); }, 0);
+      rows = rows.concat([['其他 ' + rest.length + ' 项', c, Math.round(r * 1e4) / 1e4]]);
+    }
+    return rows.map(function (x) {
+      return '<div class="stat-line"><span>' + S.esc(x[0]) + '</span><b>' + S.fmt.num(x[1]) + ' 次 · ' +
+        (x[2] == null ? '—' : (x[2] * 100).toFixed(1) + '%') + '</b></div>';
+    }).join('');
+  }
+
+  function optTagRows(arr) {
+    if (!arr || !arr.length) return '<div style="font-size:12px;color:#b6bfd0;padding:6px 0">暂无标签</div>';
+    return arr.map(function (x) {
+      return '<div class="stat-line"><span>' + S.esc(x[0]) + '</span><b>' + S.fmt.num(x[1]) + ' 次 · ' +
+        (x[2] == null ? '—' : (x[2] * 100).toFixed(1) + '%') + '</b></div>';
+    }).join('');
+  }
+
+  function optMainHtml(rec, t, plats) {
+    var meta = S.optAll().meta || {};
+    var others = '全站 ' + (meta.tasks || 0) + ' 个任务中有 ' + (meta.withContent || 0) + ' 个任务导入并追踪了内容（共 ' + (meta.contents || 0) + ' 条）';
+    if (!rec || !rec.ov || !(rec.ov.n > 0)) {
+      return '<div class="card"><div class="card-head"><div><h3>优化内容追踪</h3>' +
+        '<p>原站同页签：监测该任务导入的内容被 AI 引用多少次</p></div>' +
+        S.tag('该任务未导入内容', 'grey') + '</div>' +
+        '<div class="notice" style="margin-bottom:14px"><div><b>为什么这里没有追踪数据</b>：原站「优化内容追踪」是按监控任务维护的（opt-contents），' +
+        '不是账号级「品牌内容资产库」——在别的任务导入的内容不会出现在这里。该任务在原站的已导入内容数为 <b>0</b>，' +
+        '所以没有可追踪的引用数据，并非本站没接到接口。' + others + '，可在那些项目的本页签看到真实追踪结果。' +
+        '若在原站该任务下点「新增内容」导入内容，重新采集后本站即可显示（本站只读，不代写原站）。</div></div>' +
+        '<div class="grid g4">' +
+        optStat('已导入内容数', '0', '条', '原站该任务 opt-contents 为空', '#9aa5b8') +
+        optStat('昨日引用次数', '—', '', '无内容可追踪', '#9aa5b8') +
+        optStat('总引用次数', '—', '', '无内容可追踪', '#9aa5b8') +
+        optStat('覆盖 AI 平台', plats.length + ' 个', '', S.esc(plats.join('、') || '—'), '#9aa5b8') +
+        '</div>' +
+        '<div class="hint" style="margin-top:10px">数据来源：原站 <code>/api/v1/brand-monitor/tasks/{id}/opt-contents/overview|metrics|list</code>（本次快照已对全部 ' + (meta.tasks || 0) + ' 个任务探测）</div></div>';
+    }
+    var ov = rec.ov, mt = rec.mt || {}, plat = mt.plat || [], list = rec.list || [];
+    var win = (rec.s || '') + ' ~ ' + (rec.e || '');
+    var trendSum = (mt.dt || []).reduce(function (a, x) { return a + (x[1] || 0); }, 0);
+    var platNames = plat.map(function (x) { return x[1]; }).filter(Boolean);
+    var cards = '<div class="grid g4">' +
+      optStat('已导入内容数', ov.n, '条',
+        (list.length !== ov.n ? '原站列表可查 ' + list.length + ' 条' : '已全部进入内容列表'), '') +
+      optStat('昨日引用次数', ov.td == null ? '—' : ov.td, ov.td == null ? '' : '次',
+        ov.td == null ? '原站未返回（窗口内合计 ' + trendSum + ' 次）' : optDelta(ov.dTd), '') +
+      optStat('总引用次数', ov.tt == null ? '—' : ov.tt, ov.tt == null ? '' : '次',
+        (ov.tt == null ? '原站未返回（窗口内合计 ' + trendSum + ' 次）' : optDelta(ov.dTt) + ' · 窗口内 ' + S.fmt.num(trendSum) + ' 次'), '#2b6cf0') +
+      optStat('覆盖 AI 平台', plat.length || plats.length, '个',
+        S.esc(platNames.join('、') || plats.join('、') || '—'), '') +
+      '</div>';
+
+    var topList = list.slice().sort(function (a, b) { return (b.tt || 0) - (a.tt || 0); }).slice(0, 10);
+    var topHtml = topList.length ? topList.map(function (x, i) {
+      return '<div class="rankrow"><div class="no' + (i < 3 ? ' t' + (i + 1) : '') + '">' + (i + 1) + '</div>' +
+        '<div class="nm">' + (x.u ? '<a href="' + S.esc(x.u) + '" target="_blank" rel="noopener" class="tlink">' + S.esc(x.ti) + '</a>' : S.esc(x.ti)) +
+        '<em>' + S.esc(x.site || '—') + '</em></div>' +
+        '<div class="val" style="flex:0 0 72px">' + S.fmt.num(x.tt) + ' 次</div></div>';
+    }).join('') : '<div class="empty" style="padding:24px 8px">原站列表接口返回 0 条内容</div>';
+
+    return '<div class="card"><div class="card-head"><div><h3>优化内容追踪</h3>' +
+      '<p>原站同页签口径：该任务导入的内容被 AI 引用了多少次 · 窗口 ' + S.esc(win) + '</p></div>' +
+      S.tag('已接入原站数据', 'green') + '</div>' +
+      cards +
+      '<div class="card" style="margin-top:14px;box-shadow:none;border:1px solid #eef1f6"><div class="card-head"><div><h3 style="font-size:13.5px">引用趋势</h3>' +
+      '<p>窗口内每日被引用次数（窗口内合计 ' + S.fmt.num(trendSum) + ' 次，原站累计 ' + (ov.tt == null ? '—' : S.fmt.num(ov.tt)) + ' 次）</p></div></div>' +
+      '<div id="optTrend"></div></div>' +
+      '<div class="grid g2" style="margin-top:14px">' +
+      '<div class="card" style="box-shadow:none;border:1px solid #eef1f6"><div class="card-head"><div><h3 style="font-size:13.5px">来源站点分布</h3><p>被引用内容所在的站点（窗口内）</p></div></div>' +
+      optDistRows(mt.site || [], 8) + '</div>' +
+      '<div class="card" style="box-shadow:none;border:1px solid #eef1f6"><div class="card-head"><div><h3 style="font-size:13.5px">AI 平台引用分布</h3><p>各平台引用这些内容的次数（窗口内）</p></div></div>' +
+      optDistRows(plat.map(function (x) { return [x[1], x[2], x[3]]; }), 8) + '</div>' +
       '</div>' +
+      '<div class="grid g2" style="margin-top:14px">' +
+      '<div class="card" style="box-shadow:none;border:1px solid #eef1f6"><div class="card-head"><div><h3 style="font-size:13.5px">内容标签分布</h3><p>被引用内容按原站标签的覆盖情况（窗口内）</p></div></div>' +
+      '<div style="font-size:12px;font-weight:650;margin:2px 0 2px">意图维度</div>' + optTagRows((mt.tag || {}).intent) +
+      '<div style="font-size:12px;font-weight:650;margin:10px 0 2px">作者身份</div>' + optTagRows((mt.tag || {}).identity) +
+      '<div style="font-size:12px;font-weight:650;margin:10px 0 2px">信源层级</div>' + optTagRows((mt.tag || {}).source) +
+      ((mt.tag && mt.tag.custom && mt.tag.custom.length) ? '<div style="font-size:12px;font-weight:650;margin:10px 0 2px">自定义标签</div>' + optTagRows(mt.tag.custom) : '') +
+      '</div>' +
+      '<div class="card" style="box-shadow:none;border:1px solid #eef1f6"><div class="card-head"><div><h3 style="font-size:13.5px">引用最多的内容 TOP 10</h3><p>按累计引用次数排序</p></div></div>' +
+      topHtml + '</div>' +
+      '</div>' +
+      '<div class="card" style="margin-top:14px;box-shadow:none;border:1px solid #eef1f6">' +
+      '<div class="card-head"><div><h3 style="font-size:13.5px">已导入内容列表</h3>' +
+      '<p>原站该任务导入并追踪的内容，共 ' + list.length + ' 条' + (list.length !== ov.n ? '（原站已导入内容数 ' + ov.n + '，列表接口返回 ' + list.length + ' 条）' : '') + '</p></div>' +
+      '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
+      '<div class="field"><span class="ico">' + S.icon('target', 13) + '</span><input id="optQ" placeholder="搜索标题 / 站点 / 标签" style="width:170px"></div>' +
+      '<div class="field"><select id="optSort"><option value="tt">按总引用</option><option value="td">按昨日引用</option><option value="site">按来源站点</option></select></div>' +
+      '</div></div>' +
+      '<div id="optTbl"></div></div>' +
+      '<div class="hint" style="margin-top:10px">口径说明：顶部卡片取原站 <code>opt-contents/overview</code>（当前累计口径，「昨日」为原站数据日）；趋势 / 分布取 <code>opt-contents/metrics</code>，内容列表取 <code>opt-contents</code>（窗口 ' + S.esc(win) + '，全量分页 ' + ((rec.pg && rec.pg.pagesFetched) || 1) + ' / ' + ((rec.pg && rec.pg.totalPages) || 1) + ' 页）。快照截至 ' + S.esc(meta.updated || '') + '，抓取于 ' + S.esc(meta.fetched || '') + '。</div>' +
+      '</div>';
+  }
+
+  function paintOptMain(rec, t) {
+    var mt = rec.mt || {};
+    var dt = mt.dt || [];
+    var sum = dt.reduce(function (a, x) { return a + (x[1] || 0); }, 0);
+    var host = document.getElementById('optTrend');
+    if (host) {
+      if (dt.length < 2) host.innerHTML = '<div class="empty" style="padding:28px 8px">窗口内暂无趋势数据点</div>';
+      else if (!sum) host.innerHTML = '<div class="empty" style="padding:28px 8px">窗口内这些内容尚未被 AI 引用</div>';
+      else Chart.line(host, {
+        h: 210, zero: true, xTicks: 8,
+        series: [{ name: '引用次数', color: '#2b6cf0', points: dt.map(function (x) { return { x: x[0], y: x[1] }; }) }],
+        yFmt: function (v) { return String(Math.round(v * 10) / 10); },
+        xFmt: function (x) { return S.fmt.day(x); }
+      });
+    }
+
+    var list = rec.list || [];
+    var state = { q: '', sort: 'tt', page: 1 };
+    var PS = 10;
+
+    function paintTable() {
+      var arr = list.filter(function (x) {
+        if (!state.q) return true;
+        var hay = [x.ti, x.site].concat(x.it || [], x.idt || [], x.so || [], x.ct || []).join(' ').toLowerCase();
+        return hay.indexOf(state.q) >= 0;
+      });
+      arr.sort(function (a, b) {
+        if (state.sort === 'td') return (b.td || 0) - (a.td || 0) || (b.tt || 0) - (a.tt || 0);
+        if (state.sort === 'site') return String(a.site || '').localeCompare(String(b.site || '')) || (b.tt || 0) - (a.tt || 0);
+        return (b.tt || 0) - (a.tt || 0) || (b.td || 0) - (a.td || 0);
+      });
+      var total = arr.length;
+      var pages = Math.max(1, Math.ceil(total / PS));
+      if (state.page > pages) state.page = pages;
+      var rows = arr.slice((state.page - 1) * PS, state.page * PS).map(function (x, i) {
+        var tags = [];
+        (x.it || []).forEach(function (l) { tags.push({ l: l, c: 'blue' }); });
+        (x.idt || []).forEach(function (l) { tags.push({ l: l, c: 'pink' }); });
+        (x.so || []).forEach(function (l) { tags.push({ l: l, c: 'amber' }); });
+        (x.ct || []).forEach(function (l) { tags.push({ l: l, c: 'grey' }); });
+        var tagHtml = tags.length
+          ? tags.slice(0, 4).map(function (z) { return '<span class="tag ' + z.c + '">' + S.esc(z.l) + '</span>'; }).join(' ') +
+            (tags.length > 4 ? ' <span style="font-size:11px;color:#8a94a6" title="' + S.esc(tags.map(function (z) { return z.l; }).join(' / ')) + '">+' + (tags.length - 4) + '</span>' : '')
+          : '<span style="color:#c3ccdb">—</span>';
+        return '<tr><td class="num" style="color:#9aa5b8">' + ((state.page - 1) * PS + i + 1) + '</td>' +
+          '<td style="max-width:520px">' + (x.u ? '<a href="' + S.esc(x.u) + '" target="_blank" rel="noopener" class="tlink">' + S.esc(x.ti || x.u) + '</a>' : S.esc(x.ti || '—')) + '</td>' +
+          '<td style="color:#5c6675;font-size:12px">' + S.esc(x.site || '—') + '</td>' +
+          '<td style="line-height:1.9">' + tagHtml + '</td>' +
+          '<td class="num">' + S.fmt.num(x.td) + '</td>' +
+          '<td class="num"><b>' + S.fmt.num(x.tt) + '</b></td></tr>';
+      }).join('');
+      var html = '<div class="tbl-scroll"><table><thead><tr><th class="num" style="width:46px">#</th><th>内容</th><th>来源站点</th><th>标签</th><th class="num">昨日引用</th><th class="num">总引用</th></tr></thead><tbody>' +
+        (rows || '<tr><td colspan="6"><div class="empty" style="padding:26px">' + (list.length ? '没有匹配的内容' : '原站列表接口返回 0 条内容') + '</div></td></tr>') +
+        '</tbody></table></div>';
+      var hostT = document.getElementById('optTbl');
+      if (!hostT) return;
+      if (total > PS) {
+        var pg = S.pager(total, state.page, PS, function (p) { state.page = p; paintTable(); });
+        hostT.innerHTML = html + '<div style="padding:0 14px 12px">' + pg.html + '</div>';
+        pg.bind(hostT);
+      } else {
+        hostT.innerHTML = html + '<div style="padding:0 14px 10px;font-size:11.5px;color:#8a94a6">共 ' + total + ' 条内容</div>';
+      }
+    }
+    paintTable();
+    var qi = document.getElementById('optQ'), si = document.getElementById('optSort');
+    if (qi) qi.oninput = function () { state.q = qi.value.trim().toLowerCase(); state.page = 1; paintTable(); };
+    if (si) si.onchange = function () { state.sort = si.value; state.page = 1; paintTable(); };
+  }
+
+  function paintOpt(box, t, d) {
+    box.innerHTML =
+      '<div id="optMain"><div class="loading"><div class="spin"></div>正在加载优化内容追踪数据…</div></div>' +
       '<div id="optOpp" style="margin-top:14px"><div class="loading"><div class="spin"></div>' +
       '正在汇总引用与问答数据，推导优化机会…</div></div>';
+
+    S.loadOpt().then(function () {
+      var host = document.getElementById('optMain');
+      if (!host) return;
+      var rec = S.opt(t.id);
+      host.innerHTML = optMainHtml(rec, t, (t.platforms || []));
+      if (rec && rec.ov && rec.ov.n > 0) paintOptMain(rec, t);
+    }).catch(function () {
+      var host = document.getElementById('optMain');
+      if (host) host.innerHTML = '<div class="card"><div class="card-head"><div><h3>优化内容追踪</h3>' +
+        '<p>原站同页签：监测该任务导入的内容被 AI 引用多少次</p></div>' + S.tag('加载失败', 'red') + '</div>' +
+        '<div class="notice"><div>优化内容追踪数据加载失败（data/opt.js 未加载）。请通过本地 HTTP 服务或线上页面重新打开。</div></div></div>';
+    });
 
     Promise.all([
       S.loadCite().catch(function () { return null; }),
@@ -613,7 +803,7 @@
           '」下没有其它已产出引用数据的项目，无法做媒体缺口横向对比。可在同品类下补充竞品监控项目后再看本项。</div>'
         : '<div class="empty" style="padding:26px 8px">本品已覆盖品类内主要被引媒体。</div>');
 
-    return '<div class="card"><div class="card-head"><div><h3>内容优化机会（可由现有数据推导）</h3>' +
+    return '<div class="card"><div class="card-head"><div><h3>内容优化机会（补充推导）</h3>' +
       '<p>问题缺口来自「AI 问答表现」，媒体缺口来自「引用分析」，均按同品类项目横向对比</p></div></div>' +
       kpis +
       '<div class="grid g2" style="margin-top:12px">' +
@@ -629,8 +819,8 @@
             ? '权威信源明显弱于同品类，应优先争取官媒、百科与官网收录，再补 UGC 铺量。'
             : '与同品类基本持平，可按「问题缺口优先」的顺序安排内容。') +
         '</div></div>' : '') +
-      '<div class="hint" style="margin-top:10px">说明：本条不等同于原站「优化内容追踪」——原站追踪的是账号自己导入的内容，' +
-      '本站没有内容资产库数据，因此改为从引用结构和问答矩阵推导可执行的内容缺口，所有数字均可回溯到对应模块。</div>' +
+      '<div class="hint" style="margin-top:10px">说明：本块为补充推导——从引用结构和问答矩阵反推「该补什么内容、投到哪些媒体」，' +
+      '不等同于上方原站「优化内容追踪」的自有内容引用统计；所有数字均可回溯到对应模块。</div>' +
       '</div>';
   }
 

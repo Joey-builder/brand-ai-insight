@@ -345,6 +345,7 @@
       cite: p.cite || {},
       citeRaw: null,
       qa: p.qa || null,
+      opt: p.opt || null,
       ai: p.ai || null,
       sourceTag: '原站接口实时（' + (p.collectedAt || '') + '）'
     };
@@ -675,6 +676,19 @@
       if (ansCiN) b.add({ label: '逐条引用明细', value: ansCited + ' 条回答 / ' + ansCiN + ' 处引用', num: ansCiN, unit: 'num', src: srcAns, scope: scope });
       if (N.qa.ansMeta && N.qa.ansMeta.total > ansRows.length) {
         b.add({ label: '回答原文取数上限', value: '窗口内共 ' + N.qa.ansMeta.total + ' 条，已取 ' + ansRows.length + ' 条（' + (N.qa.ansMeta.pagesFetched || 0) + '/' + (N.qa.ansMeta.totalPages || 0) + ' 页）', num: ansRows.length, unit: 'num', src: srcAns, scope: scope, kind: 'meta' });
+      }
+    }
+
+    /* --- 优化内容追踪（原站任务级 opt-contents） --- */
+    if (N.opt && N.opt.overview) {
+      var oo = N.opt.overview;
+      var srcOpt = '原站 opt-contents 接口';
+      b.add({ label: '已导入追踪内容', value: (oo.contentCount || 0) + ' 条', num: oo.contentCount || 0, unit: 'num', src: srcOpt, scope: scope, note: '原站「优化内容追踪」页签：该任务导入内容的引用统计' });
+      if (oo.totalCiteCnt != null) b.add({ label: '追踪内容总引用', value: oo.totalCiteCnt + ' 次', num: oo.totalCiteCnt, unit: 'num', src: srcOpt, scope: scope });
+      if (oo.todayCiteCnt != null) b.add({ label: '追踪内容昨日引用', value: oo.todayCiteCnt + ' 次', num: oo.todayCiteCnt, unit: 'num', src: srcOpt, scope: scope });
+      if (N.opt.metrics && (N.opt.metrics.dailyTrend || []).length) {
+        var oSum = N.opt.metrics.dailyTrend.reduce(function (a, x) { return a + (x.citeCnt || 0); }, 0);
+        b.add({ label: '追踪内容窗口内引用', value: oSum + ' 次', num: oSum, unit: 'num', src: srcOpt, scope: scope });
       }
     }
 

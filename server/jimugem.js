@@ -258,6 +258,34 @@ async function collect(taskId) {
   } catch (e) {
     out.ans = { answerList: [], pagination: null, pagesFetched: 0, totalPages: 0, full: false, error: e.message };
   }
+  /* 优化内容追踪：原站任务级 opt-contents（overview / metrics / 列表全量分页），
+   * 即原站监控看板「优化内容追踪」页签的数据接口；contentCount=0 时只取 overview，省掉两次请求。 */
+  try {
+    const ov = await call('/api/v1/brand-monitor/tasks/' + taskId + '/opt-contents/overview');
+    if (ov && ov.contentCount > 0) {
+      const mt = await call('/api/v1/brand-monitor/tasks/' + taskId + '/opt-contents/metrics', {
+        method: 'POST', body: { startDate: startDate, endDate: endDate, modelList: modelList }
+      });
+      const list = [];
+      let page = 1, totalPages = 1, pag = null;
+      do {
+        const r = await call('/api/v1/brand-monitor/tasks/' + taskId + '/opt-contents?page=' + page + '&size=100');
+        list.push.apply(list, r.list || []);
+        pag = r.pagination || pag;
+        totalPages = (r.pagination && r.pagination.totalPages) || 1;
+        page++;
+      } while (page <= totalPages && page <= 20);
+      out.opt = {
+        overview: ov, metrics: mt, list: list, pagination: pag,
+        pagesFetched: Math.min(page - 1, 20), totalPages: totalPages,
+        full: list.length >= ((pag && pag.total) || 0)
+      };
+    } else {
+      out.opt = { overview: ov || null, metrics: null, list: [], pagination: null, pagesFetched: 0, totalPages: 0, full: true };
+    }
+  } catch (e) {
+    out.opt = { overview: null, metrics: null, list: [], pagination: null, pagesFetched: 0, totalPages: 0, full: false, error: e.message };
+  }
   return out;
 }
 
@@ -266,5 +294,6 @@ module.exports = {
   status: function () {
     return { configured: !!(USER && PASS), login: !!S.at, uid: S.uid || null, exp: S.exp || null };
   },
-  ensure: ensure
+  ensure: ensure,
+  call: call
 };

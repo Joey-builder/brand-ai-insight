@@ -7,10 +7,12 @@
   var CITE = window.__CITE__ || null;
   var QA = window.__QA__ || null;
   var AIR = window.__AI__ || null;
+  var OPT = window.__OPT__ || null;
   var loading = null;
   var loadingCite = null;
   var loadingQA = null;
   var loadingAI = null;
+  var loadingOpt = null;
 
   var S = {
     core: CORE,
@@ -43,7 +45,7 @@
   };
 
   /* ---------------- 引用 / 问答 懒加载 ---------------- */
-  var VER = '147';
+  var VER = '151';
 
   function lazy(getter, file, key) {
     return function () {
@@ -91,6 +93,22 @@
     return loadingAI;
   };
   S.ai = function (brand) { return (AIR && AIR.brands && AIR.brands[brand]) || null; };
+
+  /* 优化内容追踪（原站任务级 opt-contents） */
+  S.loadOpt = function () {
+    if (OPT) return Promise.resolve(OPT);
+    if (loadingOpt) return loadingOpt;
+    loadingOpt = new Promise(function (res, rej) {
+      var s = document.createElement('script');
+      s.src = 'data/opt.js?v=' + VER;
+      s.onload = function () { OPT = window.__OPT__ || { meta: {}, tasks: {} }; loadingOpt = null; res(OPT); };
+      s.onerror = function () { loadingOpt = null; rej(new Error('opt.js load failed')); };
+      document.head.appendChild(s);
+    });
+    return loadingOpt;
+  };
+  S.opt = function (id) { return (OPT && OPT.tasks && OPT.tasks[id]) || null; };
+  S.optAll = function () { return OPT || { meta: {}, tasks: {} }; };
 
   /* 品牌名可能带后缀（如「海尔洗衣机」），做一次包含匹配 */
   S.aiBrand = function (name) {

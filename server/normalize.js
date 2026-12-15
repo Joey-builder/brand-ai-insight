@@ -229,6 +229,26 @@ function build(raw, taskId) {
     cons = Math.round(Math.max(0, 100 - sd * 100 * 2.2) * 100) / 100;
   }
 
+  /* 优化内容追踪（原站任务级 opt-contents） */
+  let opt = null;
+  if (raw.opt && raw.opt.overview) {
+    const ro = raw.opt;
+    const olist = ro.list || [];
+    opt = {
+      overview: ro.overview,
+      metrics: ro.metrics || null,
+      listCount: olist.length,
+      pagination: ro.pagination || null,
+      pagesFetched: ro.pagesFetched || 0,
+      totalPages: ro.totalPages || 0,
+      full: !!ro.full,
+      error: ro.error || null,
+      top: olist.slice().sort(function (a, b) { return (b.totalCiteCnt || 0) - (a.totalCiteCnt || 0); }).slice(0, 10).map(function (x) {
+        return { title: x.title || '', url: x.url || '', site: x.sourceSite || '', today: x.todayCiteCnt || 0, total: x.totalCiteCnt || 0 };
+      })
+    };
+  }
+
   return {
     mode: 'live',
     task: {
@@ -267,6 +287,7 @@ function build(raw, taskId) {
     trends: trends,
     cite: { rate: rate, level: level, levelDetail: levelDetail, top: top, topMeta: topMeta },
     qa: { cells: cells, ans: ansList, ansMeta: ansMeta },
+    opt: opt,
     ai: null,
     sources: [
       { name: '任务详情', path: '/api/v1/brand-monitor/tasks/' + taskId },
@@ -277,7 +298,8 @@ function build(raw, taskId) {
       { name: '引用率', path: '/api/v1/insights/citationRate' },
       { name: '引用平台层级', path: '/api/v1/insights/citationPlatformLevel' },
       { name: '高引用内容（全量分页）', path: '/api/v1/insights/citation-top-content' },
-      { name: '回答原文与逐条引用明细（全量分页）', path: '/api/v1/admin/brand-monitor/tasks/' + taskId + '/answers' }
+      { name: '回答原文与逐条引用明细（全量分页）', path: '/api/v1/admin/brand-monitor/tasks/' + taskId + '/answers' },
+      { name: '优化内容追踪（任务级 opt-contents）', path: '/api/v1/brand-monitor/tasks/' + taskId + '/opt-contents' }
     ],
     collectedAt: new Date().toLocaleString('zh-CN', { hour12: false })
   };
