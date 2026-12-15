@@ -259,7 +259,21 @@ function liveCase(file) {
   ok(Math.abs(P.derived.cite.hhi - 1183.29) < 0.5, '706 HHI 应约 1183');
   ok(P.dx.length === 6 && P.causes.length === 5 && P.hyps.length === 4 && P.acts.length === 6, '706 D/A/H/P 数量应为 6/5/4/6，实际 ' +
     P.dx.length + '/' + P.causes.length + '/' + P.hyps.length + '/' + P.acts.length);
-  ok(P.gaps.length === 5, '706 缺失与口径应为 5 项，实际 ' + P.gaps.length);
+  /* 缺失与口径：随取数完整度变化——高引用内容全量取回后不再列为缺口；回答原文取回后「逐条引用归属」由缺失转为口径提示 */
+  var ansN = (data.qa && data.qa.ans || []).length;
+  var topMeta = (data.cite && data.cite.topMeta) || null;
+  var topFull = !!(topMeta && (topMeta.full != null ? topMeta.full : (topMeta.total != null && (data.cite.top || []).length >= topMeta.total)));
+  var gapOf = function (it) { return P.gaps.filter(function (g) { return g.item === it; })[0] || null; };
+  ok(P.gaps.length === (topFull ? 4 : 5), '706 缺失与口径应为 ' + (topFull ? 4 : 5) + ' 项（高引用内容' + (topFull ? '已全量' : '未全量') + '），实际 ' + P.gaps.length);
+  ok(!topFull || !gapOf('高引用内容'), '706 高引用内容全量取回后不应再列为缺口');
+  ok(!!gapOf('投放 / 发文排期') && gapOf('投放 / 发文排期').status === '缺失', '706 投放 / 发文排期应保持缺失');
+  var gCite = gapOf('逐条引用归属');
+  ok(!!gCite && gCite.status === (ansN ? '口径提示' : '缺失'), '706 逐条引用归属状态应随回答原文是否取回变化，实际 ' + (gCite && gCite.status));
+  if (ansN) {
+    ok(P.derived.ansCite && P.derived.ansCite.n === ansN, '706 取回回答原文后步骤5应产出回答级引用统计（n=' + ansN + '）');
+    ok(P.steps[4].tables && P.steps[4].tables.length === 3, '706 步骤5应包含回答级引用交叉表（3 张表），实际 ' + ((P.steps[4].tables || []).length));
+    ok(P.steps[4].tables[2].rows.length > 0 && P.steps[4].tables[2].rows[0].c.length === 6, '706 回答级引用交叉表应有数据且列数对齐');
+  }
   ok(P.acts[0].pri === 'P0' && P.acts[0].dx.indexOf('D1') >= 0, '706 P1 应为 P0 且关联 D1');
   ok(E.facts.length > base, '过程应追加派生事实');
   ok(Math.abs(P.derived.cond.rows.filter(function (x) { return x.self; })[0].mid - 0.0782) < 0.0005, '706 mid 应为 7.82pp');
@@ -289,6 +303,7 @@ Promise.resolve()
   })
   .then(function () {
     if (liveFile && fs.existsSync(liveFile)) return liveCase(liveFile);
+    if (fs.existsSync('/tmp/live706_full.json')) return liveCase('/tmp/live706_full.json');
     if (fs.existsSync('/tmp/collect706_new.json')) return liveCase('/tmp/collect706_new.json');
     console.log('（未提供实时取数 JSON，跳过 706 实测断言）');
   })

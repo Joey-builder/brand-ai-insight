@@ -153,6 +153,32 @@ async function call(path, opt) {
   return j.data;
 }
 
+/* 分页取全：原站 pageSize 固定 20（传更大也按 20 返回），按 pagination.totalPages 并发翻页。
+ * 单页失败不拖垮整次取数，用 full 标记是否真的取全，供前端「缺失与口径」如实说明。 */
+async function paged(path, body, listKey, opt) {
+  opt = opt || {};
+  const maxPages = opt.maxPages || 60;
+  const first = await call(path, { method: 'POST', body: Object.assign({}, body, { page: 1, pageSize: 20 }) });
+  const list = (first[listKey] || []).slice();
+  const pg = first.pagination || {};
+  const totalPages = Math.max(1, pg.totalPages || 1);
+  const last = Math.min(totalPages, maxPages);
+  let done = 1;
+  const CONC = opt.conc || 8;
+  while (done < last) {
+    const batch = [];
+    for (let p = done + 1; p <= Math.min(done + CONC, last); p++) batch.push(p);
+    const rs = await Promise.all(batch.map(function (p) {
+      return call(path, { method: 'POST', body: Object.assign({}, body, { page: p, pageSize: 20 }) })
+        .catch(function () { return null; });
+    }));
+    rs.forEach(function (r) { if (r && r[listKey]) list.push.apply(list, r[listKey]); });
+    done += batch.length;
+  }
+  const full = done >= totalPages && (pg.total == null || list.length >= pg.total);
+  return { list: list, pagination: pg, pages: done, totalPages: totalPages, full: full };
+}
+
 /* ---------------- 取数 ---------------- */
 function ymd(d) {
   const t = new Date(d);
@@ -215,7 +241,23 @@ async function collect(taskId) {
   out.qd = await call('/api/v1/brand-monitor/tasks/' + taskId + '/question-details', { method: 'POST', body: qbase });
   out.cr = await call('/api/v1/insights/citationRate', { method: 'POST', body: cbase });
   out.cp = await call('/api/v1/insights/citationPlatformLevel', { method: 'POST', body: cbase });
-  out.ct = await call('/api/v1/insights/citation-top-content', { method: 'POST', body: Object.assign({}, cbase, { page: 1, pageSize: 20 }) });
+  /* 高引用内容：原站分页，最多 100 条（5 页），全量取回 */
+  const ctAll = await paged('/api/v1/insights/citation-top-content', cbase, 'topContent', { maxPages: 10 });
+  out.ct = {
+    topContent: ctAll.list, pagination: ctAll.pagination,
+    pagesFetched: ctAll.pages, totalPages: ctAll.totalPages, full: ctAll.full
+  };
+  /* 回答原文（含每条 citationContents 引用明细）：窗口全量最多 60 页 / 1200 条，失败不阻塞整次取数 */
+  try {
+    const ansAll = await paged('/api/v1/admin/brand-monitor/tasks/' + taskId + '/answers',
+      { startDate: startDate, endDate: endDate, modelList: modelList }, 'answerList', { maxPages: 60 });
+    out.ans = {
+      answerList: ansAll.list, pagination: ansAll.pagination,
+      pagesFetched: ansAll.pages, totalPages: ansAll.totalPages, full: ansAll.full
+    };
+  } catch (e) {
+    out.ans = { answerList: [], pagination: null, pagesFetched: 0, totalPages: 0, full: false, error: e.message };
+  }
   return out;
 }
 

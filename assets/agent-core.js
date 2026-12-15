@@ -666,7 +666,16 @@
       b.add({ label: '问答格子（问题×选中平台）', value: sub.cells + ' 个', num: sub.cells, unit: 'num', src: srcDet, scope: scopePlat });
     }
     if (N.qa && (N.qa.ans || []).length) {
-      b.add({ label: '已留存回答原文', value: N.qa.ans.length + ' 条', num: N.qa.ans.length, unit: 'num', src: srcQA, scope: scope });
+      /* 快照来自 data/qa.js；实时链路来自原站 answers 接口（含每条回答的 citationContents 引用明细） */
+      var srcAns = N.mode === 'live' ? '原站 answers 接口' : 'data/qa.js';
+      var ansRows = N.qa.ans;
+      var ansCiN = 0, ansCited = 0;
+      ansRows.forEach(function (a) { var c = (a.ci || []).length; ansCiN += c; if (c) ansCited += 1; });
+      b.add({ label: '已留存回答原文', value: ansRows.length + ' 条', num: ansRows.length, unit: 'num', src: srcAns, scope: scope });
+      if (ansCiN) b.add({ label: '逐条引用明细', value: ansCited + ' 条回答 / ' + ansCiN + ' 处引用', num: ansCiN, unit: 'num', src: srcAns, scope: scope });
+      if (N.qa.ansMeta && N.qa.ansMeta.total > ansRows.length) {
+        b.add({ label: '回答原文取数上限', value: '窗口内共 ' + N.qa.ansMeta.total + ' 条，已取 ' + ansRows.length + ' 条（' + (N.qa.ansMeta.pagesFetched || 0) + '/' + (N.qa.ansMeta.totalPages || 0) + ' 页）', num: ansRows.length, unit: 'num', src: srcAns, scope: scope, kind: 'meta' });
+      }
     }
 
     /* --- AI 画像 --- */
@@ -1249,6 +1258,91 @@
     }
 
     /* ================= 步骤 5：信源结构与集中度 ================= */
+    /* ---- 回答级引用明细（回答原文 citationContents，实时与快照同构）：覆盖 + 「引用 × 提及」交叉 ---- */
+    var ansAll = (N.qa && N.qa.ans) || [];
+    var ansMetaG = (N.qa && N.qa.ansMeta) || null;
+    var ansStat = null, ansTable = null, ansJudge = '', ansCovId = '', ansPickId = '';
+    if (ansAll.length) {
+      var aN = ansAll.length, aHit = 0, aWithCi = 0, aCi = 0, aUrl = {};
+      var aPlat = {};
+      ansAll.forEach(function (a) {
+        var h = a.h ? 1 : 0;
+        if (h) aHit += 1;
+        var ci = a.ci || [];
+        if (ci.length) aWithCi += 1;
+        aCi += ci.length;
+        var seen = {};
+        ci.forEach(function (c) {
+          var pn = String((c && c[0]) || '').trim() || '未标注平台';
+          if (c && c[1]) aUrl[c[1]] = 1;
+          var o = aPlat[pn] || (aPlat[pn] = { p: pn, src: 0, srcH: 0, ci: 0 });
+          o.ci += 1;
+          if (!seen[pn]) { seen[pn] = 1; o.src += 1; if (h) o.srcH += 1; }
+        });
+      });
+      var aUrlN = Object.keys(aUrl).length;
+      var aRows = Object.keys(aPlat).map(function (k) {
+        var o = aPlat[k];
+        var outN = aN - o.src, outH = aHit - o.srcH;
+        var rIn = o.src ? o.srcH / o.src : null;
+        var rOut = outN ? outH / outN : null;
+        return { p: o.p, src: o.src, srcH: o.srcH, ci: o.ci, outN: outN, outH: outH, rIn: rIn, rOut: rOut, diff: (rIn != null && rOut != null) ? rIn - rOut : null };
+      }).sort(function (x, y) { return (y.src - x.src) || (y.ci - x.ci) || (x.p < y.p ? -1 : x.p > y.p ? 1 : 0); });
+      /* 两组提及率之差用两比例 z 检验衡量可信度：z = (p1 − p2) / √(p(1−p)(1/n1 + 1/n2))，p 为合并提及率。
+         样本门槛：引用该平台的回答 ≥ max(10, 5% 已取回答) 且未引用 ≥10；解读取 |z| 最大且 |z|≥1.96、|差|≥3pp 的平台。 */
+      var aMin = Math.max(10, Math.round(aN * 0.05));
+      var aUse = aRows.filter(function (o) { return o.src >= 2 && o.outN >= 1; });
+      aUse.forEach(function (o) {
+        if (o.diff == null || !o.src || !o.outN) { o.z = null; return; }
+        var p0 = (o.srcH + o.outH) / aN;
+        var se = Math.sqrt(Math.max(1e-9, p0 * (1 - p0)) * (1 / o.src + 1 / o.outN));
+        o.z = se ? o.diff / se : null;
+      });
+      var aPick = null;
+      aUse.forEach(function (o) {
+        if (o.src < aMin || o.outN < 10 || o.diff == null || o.z == null) return;
+        if (Math.abs(o.z) < 1.96 || Math.abs(o.diff) < 0.03) return;
+        if (!aPick || Math.abs(o.z) > Math.abs(aPick.z) + 1e-12) aPick = o;
+      });
+      ansStat = {
+        n: aN, hit: aHit, hitRate: aN ? aHit / aN : null, withCi: aWithCi, ci: aCi, urls: aUrlN,
+        platforms: aRows.length, rows: aUse, pick: aPick,
+        partial: !!(ansMetaG && ansMetaG.total > aN)
+      };
+      derived.ansCite = {
+        n: aN, hit: aHit, hitRate: ansStat.hitRate, withCi: aWithCi, ci: aCi, urls: aUrlN,
+        pick: aPick ? { p: aPick.p, src: aPick.src, srcH: aPick.srcH, outN: aPick.outN, outH: aPick.outH, rIn: aPick.rIn, rOut: aPick.rOut, diff: aPick.diff, z: Math.round(aPick.z * 100) / 100 } : null
+      };
+      ansCovId = reg({
+        label: '回答级引用覆盖',
+        value: aN + ' 条回答中 ' + aWithCi + ' 条带引用明细（' + pct(aN ? aWithCi / aN : null, 1) + '），累计 ' + aCi + ' 处引用 / ' + aUrlN + ' 个去重 URL；品牌提及 ' + aHit + ' 条（' + pct(aN ? aHit / aN : null, 1) + '）',
+        nums: [Nv(aN), Nv(aWithCi), P(aN ? aWithCi / aN : 0), Nv(aCi), Nv(aUrlN), Nv(aHit)]
+      });
+      var zTxt = function (z) { return z == null || isNaN(z) ? '—' : (z > 0 ? '+' : (z < 0 ? '−' : '')) + Math.abs(z).toFixed(2); };
+      if (aPick) {
+        var zPick = Math.round(aPick.z * 100) / 100;
+        ansPickId = reg({
+          label: '回答级引用 × 品牌提及（' + aPick.p + '）',
+          value: '引用 ' + aPick.p + ' 的回答 ' + aPick.src + ' 条提及率 ' + pct(aPick.rIn, 1) + '，未引用 ' + aPick.outN + ' 条 ' + pct(aPick.rOut, 1) + '，差 ' + sgnP(aPick.diff) + '（z=' + zTxt(zPick) + '）',
+          nums: [P(aPick.rIn), P(aPick.rOut), { v: Math.round(aPick.diff * 10000) / 100, k: 'pp' }, Nv(aPick.src), Nv(aPick.outN), Nv(Math.abs(zPick))]
+        });
+      }
+      if (aUse.length) {
+        ansTable = {
+          title: '回答级引用：引用该平台 vs 未引用的品牌提及率（按差异显著性 |z| 取前 8）',
+          cols: ['被引平台', '引用它的回答', '占已取回答', '引用时提及率', '未引用时提及率', '差（z 值）'],
+          rows: aUse.slice().sort(function (x, y) { return (Math.abs(y.z || 0) - Math.abs(x.z || 0)) || (y.src - x.src); }).slice(0, 8).map(function (o) {
+            var sig = o.z != null && Math.abs(o.z) >= 1.96 && o.diff != null && Math.abs(o.diff) >= 0.03;
+            var cls = sig && o.diff > 0 ? 'ok' : (sig && o.diff < 0 ? 'bad' : '');
+            return { cls: cls, c: [o.p, String(o.src), pct(o.src / aN, 1), pct(o.rIn, 1), pct(o.rOut, 1), o.diff == null ? '—' : (sgnP(o.diff) + '（' + zTxt(o.z) + '）')] };
+          })
+        };
+      }
+      ansJudge = '回答级：' + aN + ' 条回答原文中 ' + aWithCi + ' 条带引用明细（' + pct(aN ? aWithCi / aN : null, 1) + '），累计 ' + aCi + ' 处引用、' + aUrlN + ' 个去重 URL；引用最多的被引平台是 ' + (aRows[0] ? aRows[0].p + '（' + aRows[0].src + ' 条回答引用，占 ' + pct(aRows[0].src / aN, 1) + '）' : '—') + '。' +
+        (aPick ? '引用 ' + aPick.p + ' 的回答品牌提及率 ' + pct(aPick.rIn, 1) + '（' + aPick.srcH + '/' + aPick.src + '），未引用 ' + pct(aPick.rOut, 1) + '（' + aPick.outH + '/' + aPick.outN + '），差 ' + sgnP(aPick.diff) + '（z=' + zTxt(aPick.z) + '）——两组差异在样本内最显著，只能说明该渠道与品牌被提及同向 / 反向，不能当因果。' : '各被引平台在样本量（引用 ≥' + aMin + ' 条且未引用 ≥10 条）或差异显著性（|z|≥1.96、|差|≥3pp）上均未过线，不做渠道归因。') +
+        '口径：按回答是否至少引用 1 次该平台分两组，z 为两比例检验（合并提及率 p 算标准误），样本为已取回的 ' + aN + ' 条回答' + (ansStat.partial ? '（窗口内共 ' + ansMetaG.total + ' 条，受页数上限所限未取全）' : '') + '。';
+    }
+
     var rateAll = (cite.rate || []).slice().sort(function (a, b) { return (b.pct || 0) - (a.pct || 0); });
     var isOther = function (nm) { return /^(其他|其它|其他渠道|other)$/i.test(String(nm || '').trim()); };
     var othersItem = rateAll.filter(function (r) { return isOther(r.name); })[0] || null;
@@ -1284,18 +1378,24 @@
       var j5 = 'Top1 ' + rate[0].name + ' ' + pct(top1v) + '（第 2 名 ' + (rate[1] ? rate[1].name + ' ' + pct(rate[1].pct) + '，为第 1 名的 ' + n2(top1v / rate[1].pct, 1) + ' 倍' : '—') + '）；Top3 ' + pct(top3v) + '、Top5 ' + pct(top5v) + '、Top10 ' + pct(top10v) + '；HHI = ' + Math.round(hhi) + '（' + hhiTxt + '）。';
       if (topLayer) j5 += topLayer.name + ' 层占 ' + pct(topLayer.pct) + (topDetail.length ? '，层内 ' + topDetail[0].name + ' 一家占 ' + pct(topDetail[0].pct) : '') + (lvSorted[1] ? '；' + lvSorted[1].name + ' 层 ' + pct(lvSorted[1].pct) : '') + '。';
       if (othersItem) j5 += '接口另返回合计项「其他」' + pct(othersItem.pct) + '，未计入排名与集中度。';
+      var tables5 = [
+        { title: '信源贡献率 Top10', cols: ['排名', '信源', '贡献率', '累计'], rows: rows5, chart: 'cite' },
+        { title: '按层级（层内 TOP3）', cols: ['层级', '占比', '层内 TOP3 平台'], rows: rows5b, empty: '未返回信源层级数据' }
+      ];
+      if (ansTable) tables5.push(ansTable);
       steps.push({
         k: 'cite', no: 5, title: '信源结构与集中度',
-        how: '贡献率按接口 citationRate 降序排列；TopN 集中度 = 前 N 名贡献率之和；HHI = Σ(份额%)²（0–10000，≥2500 高度集中、1500–2500 中度集中、<1500 偏分散）；层级下钻取 citationPlatformLevel.topPlatforms（层内占比）。合计项「其他」不计入集中度。',
-        tables: [
-          { title: '信源贡献率 Top10', cols: ['排名', '信源', '贡献率', '累计'], rows: rows5, chart: 'cite' },
-          { title: '按层级（层内 TOP3）', cols: ['层级', '占比', '层内 TOP3 平台'], rows: rows5b, empty: '未返回信源层级数据' }
-        ],
-        judge: j5,
-        ev: [idConc, idLevel].concat(level.slice(0, 2).map(function (l) { return E && E.byLabel ? E.byLabel['信源分层 · ' + l.name] || '' : ''; })).filter(Boolean)
+        how: '贡献率按接口 citationRate 降序排列；TopN 集中度 = 前 N 名贡献率之和；HHI = Σ(份额%)²（0–10000，≥2500 高度集中、1500–2500 中度集中、<1500 偏分散）；层级下钻取 citationPlatformLevel.topPlatforms（层内占比）。合计项「其他」不计入集中度。' +
+          (ansStat ? '回答级：按每条回答原文的 citationContents 统计被引平台，把回答分成「引用该平台」与「未引用该平台」两组，比较品牌提及率（提及率 = 被提及回答数 ÷ 组内回答数）。' : ''),
+        tables: tables5,
+        judge: j5 + (ansJudge ? ' ' + ansJudge : ''),
+        ev: [idConc, idLevel].concat(level.slice(0, 2).map(function (l) { return E && E.byLabel ? E.byLabel['信源分层 · ' + l.name] || '' : ''; })).concat([ansCovId, ansPickId]).filter(Boolean)
       });
     } else {
-      steps.push({ k: 'cite', no: 5, title: '信源结构与集中度', how: '贡献率按 citationRate 降序排列；HHI = Σ(份额%)²。', cols: null, rows: null, judge: '未返回信源贡献率数据（citationRate 为空），无法做信源集中度与层级分析。', ev: [], miss: ['无信源数据'] });
+      var step5e = { k: 'cite', no: 5, title: '信源结构与集中度', how: '贡献率按 citationRate 降序排列；HHI = Σ(份额%)²。', judge: '未返回信源贡献率数据（citationRate 为空），无法做信源集中度与层级分析。' + (ansJudge ? ' ' + ansJudge : ''), ev: [ansCovId, ansPickId].filter(Boolean) };
+      if (ansTable) step5e.tables = [ansTable];
+      else { step5e.cols = null; step5e.rows = null; step5e.miss = ['无信源数据']; }
+      steps.push(step5e);
       gaps.push({ item: '信源贡献率', status: '缺失', text: '无 citationRate 数据，信源集中度与层级分析不可用' });
     }
 
@@ -1429,10 +1529,15 @@
     if (rate.length && !level.length) gaps.push({ item: '信源层级', status: '缺失', text: '有贡献率但无 citationPlatformLevel，层级结构不可算' });
     else if (rate.length && !lvDetail.length) gaps.push({ item: '信源层级下钻', status: '缺失', text: '层级缺少 topPlatforms 明细，层内平台构成不可算' });
     var topList = cite.top || [];
+    var topMeta = cite.topMeta || null;
+    var topFull = topMeta ? (topMeta.full != null ? !!topMeta.full : (topMeta.total != null && topList.length >= topMeta.total)) : false;
     if (rate.length || topList.length) {
       if (!topList.length) gaps.push({ item: '高引用内容', status: '缺失', text: '未返回 citation-top-content，高引用内容结构不可算' });
-      else if (cite.topMeta) gaps.push({ item: '高引用内容', status: '口径提示', text: '仅取第 ' + (cite.topMeta.page || 1) + ' 页 ' + topList.length + ' 条（榜内合计 ' + cite.topMeta.total + ' 条，pageSize=' + (cite.topMeta.size || topList.length) + '），非全量' });
-      else gaps.push({ item: '高引用内容', status: '口径提示', text: '仅返回前 ' + topList.length + ' 条，榜单总量未知（接口未给分页信息）' });
+      else if (!topFull) {
+        /* 全量取回后不再列为缺口；未取全时如实写明已取页数 / 条数与榜内总量 */
+        if (topMeta) gaps.push({ item: '高引用内容', status: '口径提示', text: '已取 ' + topList.length + ' 条（榜内合计 ' + topMeta.total + ' 条' + (topMeta.totalPages && topMeta.totalPages > 1 ? '，共 ' + topMeta.totalPages + ' 页，已取 ' + (topMeta.pagesFetched || topMeta.page || 1) + ' 页' : '') + '），非全量' });
+        else gaps.push({ item: '高引用内容', status: '口径提示', text: '仅返回前 ' + topList.length + ' 条，榜单总量未知（接口未给分页信息）' });
+      }
     }
     if (psAll.length === 0 && !ps.length) { /* 已在平台步骤写入 */ }
     if (comp.length) {
@@ -1442,7 +1547,21 @@
       gaps.push({ item: '竞品对标', status: '缺失', text: '未返回 brandRanking 竞品数据，无法做位次与条件概率分析' });
     }
     if (isSub) gaps.push({ item: '平台切片口径', status: '口径提示', text: '已按「' + platSel.join('、') + '」重算问答类指标；趋势、竞品、信源、平台分解仍为全平台口径' });
-    gaps.push({ item: '逐条引用归属', status: '缺失', text: '接口只提供「信源 → 贡献率」与「内容 → 引用次数」汇总，不提供「某条回答引用了哪些内容、品牌排第几」，无法做渠道 / 内容级因果归因' });
+    /* 逐条引用归属：取回回答原文（answers 接口）后不再是「缺失」，转为口径提示并写明已取范围与实际交叉结果 */
+    var ansHave = (N.qa && N.qa.ans) ? N.qa.ans.length : 0;
+    var ansM = (N.qa && N.qa.ansMeta) || null;
+    if (ansHave) {
+      var ansPart = !!(ansM && ansM.total > ansHave);
+      gaps.push({
+        item: '逐条引用归属', status: '口径提示',
+        text: '已取回回答原文 ' + ansHave + ' 条' + (ansM && ansM.total ? '（窗口内共 ' + ansM.total + ' 条，' + (ansPart ? '受页数上限所限未取全' : '已取全') + '）' : '') +
+          '，其中 ' + (ansStat ? ansStat.withCi : 0) + ' 条带 citationContents 引用明细、累计 ' + (ansStat ? ansStat.ci : 0) + ' 处引用，已在步骤 5 做「回答级引用 × 品牌提及」交叉' +
+          (ansStat && ansStat.pick ? '（' + ansStat.pick.p + '：引用时提及率 ' + pct(ansStat.pick.rIn, 1) + ' vs 未引用 ' + pct(ansStat.pick.rOut, 1) + '）' : '') +
+          '；接口仍不提供品牌内容在回答内的排序位次与引用先后，「哪条内容带来提及」只能作为相关线索，不能做渠道 / 内容级因果归因'
+      });
+    } else {
+      gaps.push({ item: '逐条引用归属', status: '缺失', text: '接口只提供「信源 → 贡献率」与「内容 → 引用次数」汇总，不提供「某条回答引用了哪些内容、品牌排第几」，无法做渠道 / 内容级因果归因' });
+    }
     gaps.push({ item: '投放 / 发文排期', status: '缺失', text: '无逐日发文与投放记录，周度与星期效应不能做因果分摊' });
 
     derived.gaps = gaps;
@@ -1617,15 +1736,21 @@
       addH({
         title: '单一渠道权重变化可复现周度回落',
         clue: 'Top3 渠道贡献 ' + pct(derived.cite.top3) + '，' + derived.cite.top[0].name + ' 单渠道 ' + pct(derived.cite.top1) + '；HHI ' + Math.round(derived.cite.hhi) + '。',
-        why: '接口只给「信源 → 贡献率」汇总，不提供「某条回答引用了哪些信源、品牌排第几」，无法把波动分摊到具体渠道。',
-        how: '每周抽样 ≥20 条回答，记录引用来源、品牌位次与推荐理由类型；连续 4 周（≥80 条）后可做初步归因。'
+        why: ansHave
+          ? '已取回回答原文与逐条引用平台（' + ansHave + ' 条），但接口不提供品牌内容在回答内的排序位次，引用与提及只能证明同现，不能把周度波动直接分摊到具体渠道。'
+          : '接口只给「信源 → 贡献率」汇总，不提供「某条回答引用了哪些信源、品牌排第几」，无法把波动分摊到具体渠道。',
+        how: ansHave
+          ? '按周对齐「渠道引用条数变化 → 周度提及率变化」，并用投放 / 发文排期排除同周期内容上新的影响；连续 4 周后复核。'
+          : '每周抽样 ≥20 条回答，记录引用来源、品牌位次与推荐理由类型；连续 4 周（≥80 条）后可做初步归因。'
       });
     }
     if (fullDays.length) {
       addH({
         title: '满分日由个别回答集中命中驱动',
         clue: '满分日 ' + fullDays.length + ' 天，满分次日后回落率 ' + pct(fullNextRate, 1) + '（' + fullNextFail + '/' + fullNextN + '）。',
-        why: '缺少逐条回答原文与命中明细，无法确认满分是否来自单个回答的特殊提及。',
+        why: ansHave
+          ? '已留存逐条回答原文与命中标记（' + ansHave + ' 条），但满分日样本仍少，尚未按「命中回答数 / 引用信源数 / 品牌位次」逐日排除偶发。'
+          : '缺少逐条回答原文与命中明细，无法确认满分是否来自单个回答的特殊提及。',
         how: '留存满分日回答原文，统计「命中回答数 / 引用信源数 / 品牌位次」的分布。'
       });
     }
@@ -1694,9 +1819,12 @@
       });
     }
     if (dxKeys.data) {
+      var dataDetail = (ansHave && topList.length && topFull)
+        ? '按周留存：分日回答数 n / 提及数 hits 与逐条回答命中明细（已取回 ' + ansHave + ' 条回答原文与 ' + topList.length + ' 条高引用内容，按周归档即可）；补齐逐日发文与投放排期；趋势保持全量分日不抽样。'
+        : '按周留存：分日回答数 n / 提及数 hits、全量高引用内容分页、逐条回答的引用来源与品牌位次；趋势拉全量分日而非抽样点。';
       addP({
         pri: 'P2', horizon: '本周内完成', action: '补齐数据留痕与口径',
-        detail: '按周留存：分日回答数 n / 提及数 hits、全量高引用内容分页、逐条回答的引用来源与品牌位次；趋势拉全量分日而非抽样点。',
+        detail: dataDetail,
         verify: '缺失清单中「缺失」项闭环；周报分日数据表 100% 可填。',
         ev: [], dx: D('data')
       });
