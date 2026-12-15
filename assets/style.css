@@ -628,6 +628,8 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .ag-step.done .ico { color: var(--green); }
 .ag-step.fail { border-color: #f5c9c9; background: #fef6f6; color: #b62f2f; }
 .ag-step.fail .ico { color: var(--red); }
+.ag-step.skip { color: var(--muted); opacity: .8; }
+.ag-step.skip .ico { color: var(--muted); }
 .ag-step .nt { color: var(--muted); font-size: 11px; }
 .ag-step .ms { color: #b9c2d1; font-size: 10.5px; font-variant-numeric: tabular-nums; }
 
@@ -710,6 +712,9 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .ag-vb.warn { background: #fffaf0; border-color: #f6e2bb; color: #8a5b06; }
 .ag-vb ul { margin: 6px 0 0; padding-left: 18px; }
 .ag-vb li { font-size: 12px; line-height: 1.65; }
+.ag-vb p { margin: 4px 0 0; font-size: 12px; line-height: 1.7; }
+.ag-deg .ag-err-actions { margin-top: 8px; }
+.ag-deg .ag-tip2 { opacity: .85; }
 
 /* 首次进入的接法说明 */
 .ag-first { display: block; margin-bottom: 12px; background: #f2f7ff; border-color: #d6e4ff; color: #2d5aa8; }

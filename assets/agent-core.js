@@ -1843,7 +1843,10 @@
 
   /* ================= 6. Markdown ================= */
   AG.markdown = function (r, E, digest, vres, proc) {
+    r = r || {};
     var m = E.meta || {};
+    var hasModel = !!(r.overview || (r.metrics && r.metrics.length) || (r.trend && r.trend.summary) ||
+      (r.risks && r.risks.length) || (r.causes && r.causes.length) || (r.actions && r.actions.length));
     var L = [];
     function cell(v) { return String(v == null ? '' : v).replace(/\|/g, '/').replace(/\n/g, ' '); }
     function mdTable(cols, rows) {
@@ -1856,17 +1859,24 @@
     L.push('> 项目：' + (m.name || '—') + ' ｜ 品类：' + (m.cat || '—') +
       ' ｜ 监测窗口：' + (m.window || '—') + '\n');
     L.push('> 数据来源：' + (m.sourceTag || '—') + ' ｜ 生成时间：' + new Date().toLocaleString('zh-CN') + '\n');
+    if (!hasModel) {
+      L.push('\n> 注：本次未调用模型，以下内容由规则引擎基于证据链确定性生成（分析过程 8 步、问题诊断 D、原因分析 A、待验证假设 H、可执行建议 P、缺失与口径）；模型摘要与研判章节从略。\n');
+    }
 
     L.push('\n## 一、品牌概况\n');
-    L.push(r.overview || '—');
+    L.push(r.overview || (hasModel ? '—' : '（本次未调用模型；详见下方「四、分析过程」与文末证据表）'));
 
     L.push('\n## 二、关键指标\n');
-    mdTable(['指标', '数值', '依据'], (r.metrics || []).map(function (x) {
-      return [x.label || '', x.value || '', ((x.evidence || []).join(' ') || '未标注')];
-    }));
+    if (r.metrics && r.metrics.length) {
+      mdTable(['指标', '数值', '依据'], r.metrics.map(function (x) {
+        return [x.label || '', x.value || '', ((x.evidence || []).join(' ') || '未标注')];
+      }));
+    } else {
+      L.push(hasModel ? '（无指标表）' : '模型指标解读未生成；关键事实见文末证据表（' + E.facts.length + ' 条），分析过程与诊断见下文。');
+    }
 
     L.push('\n## 三、趋势变化\n');
-    L.push((r.trend && r.trend.summary) || '—');
+    L.push((r.trend && r.trend.summary) || (hasModel ? '—' : '（模型趋势解读未生成；可见度趋势与波动率见证据表中的对应事实）'));
     if (r.trend && (r.trend.evidence || []).length) L.push('\n依据：' + r.trend.evidence.join(' '));
 
     /* 四、分析过程（规则引擎确定性演算；无 proc 时跳过） */
@@ -1924,20 +1934,25 @@
 
     var cn = proc ? ['五', '六', '七'] : ['四', '五', '六'];
 
-    L.push('\n## ' + cn[0] + '、异常与风险点（模型研判）\n');
-    (r.risks || []).forEach(function (x, i) {
-      L.push((i + 1) + '. **' + (x.title || '') + '**（' + (x.severity || 'mid') + '）—— ' + (x.detail || '') + ' ' + ((x.evidence || []).join(' ') || '[未标注依据]'));
-    });
+    if (hasModel) {
+      L.push('\n## ' + cn[0] + '、异常与风险点（模型研判）\n');
+      (r.risks || []).forEach(function (x, i) {
+        L.push((i + 1) + '. **' + (x.title || '') + '**（' + (x.severity || 'mid') + '）—— ' + (x.detail || '') + ' ' + ((x.evidence || []).join(' ') || '[未标注依据]'));
+      });
 
-    L.push('\n## ' + cn[1] + '、原因研判（模型）\n');
-    (r.causes || []).forEach(function (x, i) {
-      L.push((i + 1) + '. ' + (x.point || '') + '\n   - 依据：' + (x.basis || '—') + ' ' + ((x.evidence || []).join(' ') || '[未标注依据]'));
-    });
+      L.push('\n## ' + cn[1] + '、原因研判（模型）\n');
+      (r.causes || []).forEach(function (x, i) {
+        L.push((i + 1) + '. ' + (x.point || '') + '\n   - 依据：' + (x.basis || '—') + ' ' + ((x.evidence || []).join(' ') || '[未标注依据]'));
+      });
 
-    L.push('\n## ' + cn[2] + '、改进建议（模型）\n');
-    (r.actions || []).forEach(function (x, i) {
-      L.push((i + 1) + '. **' + (x.action || '') + '**（' + (x.owner || '—') + ' / ' + (x.horizon || '—') + '）—— ' + (x.why || '') + ' ' + ((x.evidence || []).join(' ')));
-    });
+      L.push('\n## ' + cn[2] + '、改进建议（模型）\n');
+      (r.actions || []).forEach(function (x, i) {
+        L.push((i + 1) + '. **' + (x.action || '') + '**（' + (x.owner || '—') + ' / ' + (x.horizon || '—') + '）—— ' + (x.why || '') + ' ' + ((x.evidence || []).join(' ')));
+      });
+    } else {
+      L.push('\n## ' + cn[0] + '、异常与风险点（模型研判）\n');
+      L.push('本次未调用模型，模型摘要与研判章节从略；问题诊断 / 原因分析 / 待验证假设 / 可执行建议见「四、分析过程」中的 4.9–4.13。');
+    }
 
     L.push('\n## 附：数据来源与证据表\n');
     mdTable(['编号', '事实', '数值', '来源', '口径'], E.facts.map(function (f) {

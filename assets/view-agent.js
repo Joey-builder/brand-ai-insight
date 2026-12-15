@@ -8,6 +8,7 @@
     err: null, errKind: '',
     parsed: null, taskId: null, N: null, E: null,
     digest: null, report: null, vres: null, findings: [], proc: null,
+    degrade: false, modelErr: null,
     steps: [], started: 0, abort: null, note: ''
   };
   var FILTERS = { days: null, range: null, platforms: [] };
@@ -376,6 +377,7 @@
   function reset(keepInput) {
     ST.phase = 'idle'; ST.err = null; ST.errKind = '';
     ST.N = null; ST.E = null; ST.digest = null; ST.report = null; ST.vres = null; ST.findings = []; ST.proc = null;
+    ST.degrade = false; ST.modelErr = null;
     ST.steps = []; ST.note = ''; ST.raw = null;
     if (!keepInput) ST.parsed = null;
     paintSteps();
@@ -488,7 +490,7 @@
       return E;
     });
 
-    /* 4. 摘要 */
+    /* 4. 摘要（模型不可用不整页失败：记下降级原因，继续走规则引擎报告） */
     chain = chain.then(function (E) {
       ST.phase = 'summarizing';
       begin('digest', '模型摘要');
@@ -501,18 +503,24 @@
           }
           ST.digest = j;
           end('digest', 'done', (j.notable || []).length + ' 条要点');
-          return { E: E, digest: j };
+          return { E: E, digest: j, failed: null };
         })
         .catch(function (e) {
-          end('digest', 'fail', e.kind === 'nokey' ? '未配置模型' : e.message);
-          throw e;
+          ST.modelErr = { kind: (e && e.kind) || 'unknown', msg: (e && e.message) || String(e), stage: 'digest' };
+          ST.degrade = true;
+          end('digest', 'fail', shortErr(ST.modelErr));
+          return { E: E, digest: null, failed: ST.modelErr };
         });
     });
 
     /* 5. 分析 */
     chain = chain.then(function (ctx) {
-      ST.phase = 'analyzing';
       begin('analyze', '模型研判');
+      if (ctx.failed) {
+        end('analyze', 'skip', '已跳过（仅规则引擎）');
+        return null;
+      }
+      ST.phase = 'analyzing';
       var buf = 0;
       return llm(stage2Messages(ctx.E, ctx.digest, ST.proc), {
         json: true, maxTokens: 14000,
@@ -534,15 +542,26 @@
         end('analyze', 'done', '6 段结构');
         return j;
       }).catch(function (e) {
-        end('analyze', 'fail', e.message);
-        throw e;
+        ST.modelErr = { kind: (e && e.kind) || 'unknown', msg: (e && e.message) || String(e), stage: 'analyze' };
+        ST.degrade = true;
+        end('analyze', 'fail', shortErr(ST.modelErr));
+        return null;
       });
     });
 
-    /* 6. 校验 + 渲染 */
+    /* 6. 校验 + 渲染（模型失败时跳过数字回查，直接渲染规则引擎报告） */
     chain = chain.then(function (r) {
-      ST.phase = 'validating';
       begin('validate', '数字与依据校验');
+      if (!r) {
+        ST.report = null;
+        ST.vres = null;
+        end('validate', 'skip', '仅规则引擎，无需模型数字回查');
+        ST.phase = 'done';
+        ST.abort = null;
+        paintReport();
+        return;
+      }
+      ST.phase = 'validating';
       ST.vres = A.validate(r, ST.E);
       end('validate', ST.vres.issues.length ? 'fail' : 'done',
         ST.vres.issues.length ? ST.vres.issues.length + ' 处待核' : ST.vres.count.cited + ' 处引用全部命中');
@@ -557,6 +576,38 @@
       ST.errKind = e && e.kind || 'unknown';
       paintError();
     });
+  }
+
+  /* 模型失败时的短说明（步骤条用）与完整原因（报告顶部降级提示用） */
+  function shortErr(me) {
+    if (!me) return '模型调用失败';
+    var map = {
+      nokey: '未配置模型', auth: '鉴权失败 401', quota: '额度不足 402', timeout: '调用超时',
+      json: '返回非 JSON', truncated: '输出被截断', mixed: '公网页不能连本机代理',
+      proxy: '连不上代理', net: '连不上模型接口'
+    };
+    return map[me.kind] || String(me.msg || '模型调用失败').slice(0, 46);
+  }
+  function degExplain(me) {
+    if (!me) return '';
+    var c = cfg();
+    var raw = String(me.msg || '');
+    if (me.kind === 'nokey') return '还没有可用的模型：未填 API Key，也没有可连的本机代理，已跳过模型摘要与研判。点「去设置」填写 Key + API 地址，或启动本机代理 node server/index.js。';
+    if (me.kind === 'auth') {
+      var official = raw.indexOf('api.deepseek.com') >= 0 || (!String(c.base || '').trim() && raw.indexOf('401') >= 0);
+      if (official) {
+        return '模型接口返回 401：Key 无效或已过期，且请求发往的是 DeepSeek 官方接口 api.deepseek.com（设置里「API 地址」留空即官方）。' +
+          '常见原因是「Key 与 API 地址不匹配」——比如把内网网关（api.in.zhihu.com）的 Key 发给了官方。换网关时 API 地址、Key、模型名要一起换；' +
+          '内网网关在线上 HTTPS 页面无法直连，请在电脑上运行 node server/index.js 后改用本机代理页面 http://127.0.0.1:8787/#/agent。';
+      }
+      return '模型接口鉴权失败（401）：' + raw + '。请检查「API 地址」与「API Key」是否属于同一个网关；代理模式下请检查 server/.env 的 DEEPSEEK_API_KEY / DEEPSEEK_BASE_URL。';
+    }
+    if (me.kind === 'net') return '连不上模型接口：' + raw + '。请检查网络、API 地址是否公网可达；内网网关请用本机代理页面 http://127.0.0.1:8787/#/agent。';
+    if (me.kind === 'proxy' || me.kind === 'mixed') return raw;
+    if (me.kind === 'timeout') return '模型调用超时，可点「重试模型」；推理模型耗时较长，也可以在设置里换 deepseek-chat 这类非推理模型。';
+    if (me.kind === 'quota') return '模型账户额度不足，或这个 Key 没有该模型的权限：' + raw;
+    if (me.kind === 'truncated') return '模型输出被截断（达到 max_tokens 上限，思考过程也占额度），可点「重试模型」，或换非推理模型。';
+    return '模型调用失败（' + shortErr(me) + '）：' + raw;
   }
 
   /* 实时取数 */
@@ -588,9 +639,9 @@
     var c = cfg();
     if (c.key || c.proxy || c.stub) return '';
     return '<div class="notice ag-first"><b>这台浏览器还没有可用的模型</b>' +
-      '<p>点「开始分析」仍然会取数并生成证据链，但报告正文需要模型输出。两种接法：' +
-      '① 设置里填 API Key + API 地址（直连任意公网 OpenAI 兼容网关，只存在本机 localStorage，不开代理也能出报告）；' +
-      '② 本机跑 <code>node server/index.js</code>，设置里把代理填成 <code>http://127.0.0.1:8787</code>（顺带拿到实时取数，Key 留在服务端）。域名解析到内网 IP 的网关（10. / 172. / 192.168. 开头）浏览器会禁止公网页面直连，只能走 ②。' +
+      '<p>点「开始分析」仍然会取数，并生成证据链 + 规则引擎 8 步分析过程（诊断 D / 归因 A / 假设 H / 建议 P）与完整报告；模型可用时再补充摘要与研判，模型不可用时会自动跳过模型、照常输出规则引擎报告。想启用模型有两种接法：' +
+      '① 设置里填 API Key + 与之匹配的 API 地址（直连任意公网 OpenAI 兼容网关，只存在本机 localStorage，不开代理也能出报告；API 地址留空＝DeepSeek 官方，只接受官方 Key）；' +
+      '② 本机跑 <code>node server/index.js</code>，打开 <code>http://127.0.0.1:8787/#/agent</code>（顺带拿到实时取数，Key 留在服务端 .env）。域名解析到内网 IP 的网关（10. / 172. / 192.168. 开头）浏览器禁止公网页面直连，只能走 ②。' +
       (location.protocol === 'https:' ? '注意：当前是公网 HTTPS 页面，浏览器不允许它访问本机地址，走 ② 请直接打开 <code>http://127.0.0.1:8787/#/agent</code>。' : '') + '</p>' +
       '<div class="ag-err-actions"><button class="btn sm" id="agfirstset">去设置</button></div></div>';
   }
@@ -754,7 +805,7 @@
   function paintError() {
     var kinds = {
       nokey: { t: '还没有配置模型', d: '纯前端模式填 API Key + API 地址（任意 OpenAI 兼容网关），或启动本地代理。', act: '去设置' },
-      auth: { t: '鉴权失败', d: 'Key 无效或已过期；代理模式下请检查及木账号密码。', act: '去设置' },
+      auth: { t: '鉴权失败', d: 'Key 无效、已过期，或与「API 地址」不匹配（例如把内网网关的 Key 发给了 api.deepseek.com）；代理模式下请检查及木账号密码与 server/.env。', act: '去设置' },
       quota: { t: '额度不足', d: '账户余额不足，或这个 Key 没有该模型的权限。', act: '去设置' },
       timeout: { t: '调用超时', d: '推理模型耗时较长，可重试或改用 deepseek-chat。', act: '重试' },
       json: { t: '返回格式异常', d: '模型没有按 JSON 输出。原文已保留，可展开查看后重试。', act: '重试' },
@@ -807,7 +858,7 @@
   }
 
   function paintReport() {
-    var E = ST.E, r = ST.report, v = ST.vres;
+    var E = ST.E, r = ST.report || {}, v = ST.vres, deg = !!ST.degrade;
     var m = E.meta;
     var d = E.derived;
     var winLabel = E.win ? S.dateLabel(E.win) : '整段监测窗口';
@@ -815,6 +866,7 @@
       ? '<span class="tag green">实时数据</span>'
       : '<span class="tag amber">站内快照 2026-12-11</span>';
     if (cfg().stub) srcBadge += '<span class="tag red">本地桩·未调用模型</span>';
+    if (deg) srcBadge += '<span class="tag amber">仅规则引擎 · 未调用模型</span>';
 
     var visF = E.facts.filter(function (f) { return f.label === 'AI 可见度'; })[0] || {};
     var rankF = E.facts.filter(function (f) { return f.label === '平均排名'; })[0] || {};
@@ -830,10 +882,26 @@
       ((d.platSel && d.platSel.length) ? '<span class="tag grey">只看 ' + esc(d.platSel.join('、')) + '</span>' : '') + '</div>' +
       '<div class="ag-meta-sub">监测窗口 ' + esc(m.window || '—') + ' ｜ 输出时间长度 ' + esc(winLabel) +
       (E.win ? '（' + E.win.f + ' ~ ' + E.win.t + '）' : '') +
-      ' ｜ 模型 <span id="agmodelname">' + esc(cfg().stub ? '本地桩' : (cfg().model || ST.hmodel || '—')) + '</span> ｜ 生成于 ' + md() + '</div>' +
+      ' ｜ 模型 <span id="agmodelname">' + esc(cfg().stub ? '本地桩' : (deg ? '未参与（模型失败）' : (cfg().model || ST.hmodel || '—'))) + '</span> ｜ 生成于 ' + md() + '</div>' +
       '<div class="ag-meta-actions"><button class="btn sm" id="agexp">导出 Markdown</button>' +
       '<button class="btn sm" id="agprint">打印 / PDF</button>' +
       '<button class="btn sm ghost" id="agev">证据表（' + E.facts.length + '）</button></div></div>';
+
+    /* 模型失败降级提示（分析过程与 D/A/H/P 已由规则引擎算出，不依赖模型） */
+    if (deg) {
+      html += '<div class="notice ag-vb warn ag-deg" id="agdeg"><div style="flex:1">' +
+        '<b>模型未参与：以下报告由规则引擎基于证据链自动生成（8 步分析过程 + 诊断 D / 归因 A / 假设 H / 建议 P + 缺失口径）</b>' +
+        '<p>' + esc(degExplain(ST.modelErr)) + '</p>' +
+        '<p class="ag-tip2">模型摘要、模型补充风险 / 归因 / 建议本次从略；下方的分析过程、诊断、归因、假设与建议均为确定性演算结果，可直接使用或导出 Markdown。修复模型配置后点「重试模型」即可补全模型章节。</p>' +
+        '<div class="ag-err-actions">' +
+        '<button class="btn sm primary" id="agdegretry">重试模型</button>' +
+        '<button class="btn sm" id="agdegset">去设置</button>' +
+        (location.protocol === 'https:' ? '<button class="btn sm" id="agdeglocal">用本机代理重试</button>' : '') +
+        (ST.raw ? '<button class="btn sm" id="agraw">查看模型原文</button>' : '') +
+        '</div>' +
+        (ST.raw ? '<pre class="ag-raw" id="agrawbox" hidden>' + esc(ST.raw.slice(0, 4000)) + '</pre>' : '') +
+        '</div></div>';
+    }
 
     /* 校验条 */
     if (v) {
@@ -847,9 +915,20 @@
       }
     }
 
-    /* 01 概况 */
+    /* 01 概况（模型未参与时用规则引擎概况兜底） */
+    var ovHtml;
+    if (r.overview) {
+      ovHtml = fmtText(r.overview);
+    } else {
+      var ovAuto = '（规则引擎生成，未调用模型）「' + (m.brand || '') + (m.name ? ' · ' + m.name : '') + '」在' +
+        (m.window || '监测窗口') + '：AI 可见度 ' + (visF.value || '—') + (visF.id ? '（' + visF.id + '）' : '') +
+        '，平均排名 ' + (rankF.value || '—') + (rankF.id ? '（' + rankF.id + '）' : '') +
+        (peerF && peerF.value ? '，同品类均值 ' + peerF.value + (peerF.id ? '（' + peerF.id + '）' : '') : '') +
+        '；趋势' + slopeTxt + '。';
+      ovHtml = fmtText(ovAuto);
+    }
     html += sec('01', '品牌概况', 'Brand Overview',
-      '<p class="ag-p">' + fmtText(r.overview) + '</p>' +
+      '<p class="ag-p">' + ovHtml + '</p>' +
       '<div class="ag-facts">' +
       kv('项目', m.name) + kv('品类', m.cat) + kv('监测窗口', m.window || '—') +
       kv('平台', (d.platSel && d.platSel.length)
@@ -865,20 +944,42 @@
       ['品类均值', peerF.value || '无可比样本', ''],
       ['趋势' + (platTip ? '（全平台）' : ''), slopeTxt, '']
     ];
+    var metricRows = (r.metrics || []).length ? r.metrics.map(function (x) {
+      return '<tr><td>' + esc(x.label) + '</td><td><b>' + esc(x.value) + '</b></td><td>' + evChips(x.evidence) + '</td></tr>';
+    }).join('') : (function () {
+      /* 降级时直接从证据表挑关键事实，数字与证据表严格一致 */
+      var autoFacts = [];
+      ['AI 可见度', '首位提及率', 'Top3 提及率', '平均排名', '问题命中率', '同品类均值', '健康分', '可见度趋势', '波动率'].forEach(function (lb) {
+        var f = E.facts.filter(function (x) { return x.label === lb || x.label.indexOf(lb) === 0; })[0];
+        if (f && !autoFacts.some(function (x) { return x.id === f.id; })) autoFacts.push(f);
+      });
+      return autoFacts.map(function (f) {
+        return '<tr><td>' + esc(f.label) + '</td><td><b>' + esc(f.value) + '</b></td><td>' + evChips([f.id]) + '</td></tr>';
+      }).join('');
+    })();
     html += sec('02', '关键指标', 'Key Metrics',
       '<div class="ag-kpis">' + kpis.map(function (k) {
         return '<div class="ag-kpi"><div class="lb">' + esc(k[0]) + '</div><div class="vl">' + esc(k[1]) + '</div></div>';
       }).join('') + '</div>' +
-      '<table class="tbl ag-tbl"><thead><tr><th style="width:26%">指标</th><th style="width:34%">数值</th><th>依据</th></tr></thead><tbody>' +
-      (r.metrics || []).map(function (x) {
-        return '<tr><td>' + esc(x.label) + '</td><td><b>' + esc(x.value) + '</b></td><td>' + evChips(x.evidence) + '</td></tr>';
-      }).join('') + '</tbody></table>');
+      (metricRows
+        ? '<table class="tbl ag-tbl"><thead><tr><th style="width:26%">指标</th><th style="width:34%">数值</th><th>依据</th></tr></thead><tbody>' + metricRows + '</tbody></table>'
+        : '<p class="ag-p">模型指标解读未生成，原始事实见文末证据表（' + E.facts.length + ' 条）。</p>'));
 
     /* 03 趋势 */
     var pts = (E.N.trends || {}).vis || [];
     if (E.win) pts = pts.filter(function (p) { return p.d >= E.win.f && p.d <= E.win.t; });
+    var trendHtml;
+    if (r.trend && r.trend.summary) {
+      trendHtml = fmtText(r.trend.summary) + ' ' + evChips(r.trend.evidence);
+    } else {
+      var tf = E.facts.filter(function (x) { return x.label === '可见度趋势'; })[0];
+      var vf = E.facts.filter(function (x) { return /^波动率/.test(x.label); })[0];
+      trendHtml = '<span class="ag-tip2">模型趋势解读未生成。规则引擎：' +
+        esc(tf ? tf.value : slopeTxt) + (vf ? '；' + esc(vf.label + ' ' + vf.value) : '') + '</span> ' +
+        evChips([tf && tf.id, vf && vf.id].filter(Boolean), '—');
+    }
     html += sec('03', '趋势变化', 'Trend',
-      '<p class="ag-p">' + fmtText((r.trend || {}).summary) + ' ' + evChips((r.trend || {}).evidence) + '</p>' +
+      '<p class="ag-p">' + trendHtml + '</p>' +
       '<div class="ag-chart" id="agtrend"></div>' +
       '<div class="ag-legend"><span><i style="background:#2b6cf0"></i>AI 可见度</span>' +
       '<span class="ag-tip2">' + (E.win ? '已按 ' + winLabel + ' 截取' : '整段监测窗口') + '，共 ' + pts.length + ' 个采样点</span></div>');
@@ -928,7 +1029,7 @@
     if (ruleHtml) diagExtra += '<div class="ag-subh">规则引擎异常信号</div>' + ruleHtml;
     if (modelHtml) diagExtra += '<div class="ag-subh">模型补充风险研判</div>' + modelHtml;
     html += sec('05', '问题诊断', 'Diagnosis',
-      dxHtml + (diagExtra || (dxHtml ? '' : '<p class="ag-p">未触发诊断规则，模型也未给出风险项。</p>')));
+      dxHtml + (diagExtra || (dxHtml ? '' : '<p class="ag-p">' + (deg ? '未触发诊断规则（模型未参与）。' : '未触发诊断规则，模型也未给出风险项。') + '</p>')));
 
     /* ---------- 06 原因分析：A 卡 + 模型归因 + 待验证假设 H ---------- */
     var causeList = (P && P.causes) || [];
@@ -985,6 +1086,9 @@
     ((ST.digest && ST.digest.dataGaps) || []).forEach(function (g) {
       if (g && !gapRows.some(function (x) { return same(x.text, g); })) gapRows.push({ item: '模型标注', status: '模型提示', text: String(g) });
     });
+    if (deg) {
+      gapRows.push({ item: '模型研判', status: '缺失', text: '本次未调用模型（' + shortErr(ST.modelErr) + '），报告仅包含规则引擎结果：模型摘要、模型补充风险 / 归因 / 建议未生成。' });
+    }
     var gapHtml = gapRows.length ? '<div class="tbl-scroll"><table class="tbl ag-tbl ag-gaptbl"><thead><tr>' +
       '<th style="width:16%">项目</th><th style="width:10%">状态</th><th>说明</th></tr></thead><tbody>' +
       gapRows.map(function (g) {
@@ -1053,6 +1157,15 @@
       dl(A.markdown(r, E, ST.digest, v, ST.proc), (m.brand || 'brand') + '-AI分析报告.md', 'text/markdown');
     };
     $('agprint').onclick = function () { window.print(); };
+    if ($('agdegretry')) $('agdegretry').onclick = function () {
+      run({ text: ST.parsed && ST.parsed.raw ? ST.parsed.raw : $('agq').value, taskId: ST.parsed ? null : ST.taskId });
+    };
+    if ($('agdegset')) $('agdegset').onclick = openSettings;
+    if ($('agdeglocal')) $('agdeglocal').onclick = function () {
+      var q = ST.parsed && ST.parsed.raw ? ST.parsed.raw : '';
+      location.href = 'http://127.0.0.1:8787/#/agent' + (ST.taskId ? '?task=' + ST.taskId : (q ? '?q=' + encodeURIComponent(q) : ''));
+    };
+    if ($('agraw')) $('agraw').onclick = function () { var x = $('agrawbox'); if (x) x.hidden = !x.hidden; };
   }
 
   function sec(no, cn, en, body) {
@@ -1214,7 +1327,7 @@
 
       '<label>API 地址（纯前端直连时用，留空走官方 api.deepseek.com）</label>' +
       '<input id="agbase" class="ag-in" value="' + esc(c.base) + '" placeholder="https://api.in.zhihu.com/v1">' +
-      '<p class="ag-tip">OpenAI 兼容网关都行：地址已带 <code>/v1</code> 就不再重复拼，换网关时 Key 与模型名要跟着换。域名解析到内网 IP（10. / 172. / 192.168. 开头）的网关，浏览器会禁止公网页面直连，请改用下面的代理地址（本机跑 <code>node server/index.js</code>）。</p>' +
+      '<p class="ag-tip">OpenAI 兼容网关都行：地址已带 <code>/v1</code> 就不再重复拼，换网关时 Key 与模型名要跟着换。留空＝DeepSeek 官方（只接受官方 Key）；把内网网关（如 <code>api.in.zhihu.com</code>）的 Key 发到官方地址会返回 401。域名解析到内网 IP（10. / 172. / 192.168. 开头）的网关，浏览器会禁止公网页面直连，请改用本机代理（本机跑 <code>node server/index.js</code> 后打开 <code>http://127.0.0.1:8787/#/agent</code>）。模型连不上时报告不会整页失败，会自动降级为仅规则引擎报告。</p>' +
 
       '<label>API Key（纯前端直连时用）</label>' +
       '<input id="agkey" class="ag-in" type="password" value="' + esc(c.key) + '" placeholder="sk-...">' +
@@ -1277,7 +1390,7 @@
 
   /* 窗口变化：只重绘已完成的报告（ST 里存着证据与模型输出），不动输入与步骤 */
   function onResize() {
-    if (ST.phase === 'done' && ST.E && ST.report) paintReport();
+    if (ST.phase === 'done' && ST.E && (ST.report || ST.degrade)) paintReport();
   }
 
   window.ViewAgent = { render: render, onResize: onResize };

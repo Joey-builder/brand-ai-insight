@@ -202,6 +202,12 @@ function reps(cases) {
         ok(md.indexOf('## 五、异常与风险点（模型研判）') >= 0, k + '(' + id + '): Markdown 章节编号未顺延');
         var md0 = A.markdown({ overview: 'x', metrics: [], trend: {}, risks: [], causes: [], actions: [] }, r.E, null, null, null);
         ok(md0.indexOf('## 四、异常与风险点') >= 0 && md0.indexOf('## 四、分析过程') < 0, k + '(' + id + '): 无 proc 时 Markdown 应保持原章节');
+        /* 模型失败降级：r 为空 / null 时仍应导出规则引擎报告 */
+        var mdD = A.markdown(null, r.E, null, null, P);
+        ok(mdD.indexOf('## 四、分析过程') >= 0 && mdD.indexOf('未调用模型') >= 0, k + '(' + id + '): 降级 Markdown 应保留分析过程并写明未调用模型');
+        ok(mdD.indexOf('### 4.9 问题诊断') >= 0 || P.dx.length === 0, k + '(' + id + '): 降级 Markdown 缺少问题诊断');
+        ok(mdD.indexOf('### 4.12 可执行建议') >= 0 || P.acts.length === 0, k + '(' + id + '): 降级 Markdown 缺少可执行建议');
+        ok(!/\bNaN\b|\bundefined\b/.test(mdD), k + '(' + id + '): 降级 Markdown 含 NaN/undefined');
       });
     });
   });
