@@ -24,16 +24,28 @@
 
   /* ---------------- 配置 ---------------- */
   var CFG_KEY = 'ag.cfg.v1';
+  function isLocalHost() { return /^(127\.0\.0\.1|localhost|\[::1\])$/.test(location.hostname); }
+  function isLoopbackUrl(u) { return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(\/|$)/i.test(String(u || '').trim()); }
   function cfg() {
     /* 如果页面本身就是本地代理托管的（node server/index.js 会在 8787 同时托管前端），
        默认就把代理指向当前源，本地开箱即用；线上静态页则留空，走站内快照。 */
-    var local = /^(127\.0\.0\.1|localhost|\[::1\])$/.test(location.hostname) ? location.origin : '';
+    var local = isLocalHost() ? location.origin : '';
     var d = { mode: 'auto', proxy: local, model: '', key: '', base: '', stub: false, target: 65 };
+    var saved = null;
     try {
       var s = JSON.parse(localStorage.getItem(CFG_KEY) || '{}');
+      saved = s;
       for (var k in s) if (s[k] !== undefined) d[k] = s[k];
     } catch (e) {}
     if (localStorage.getItem('ag.stub') === '1') d.stub = true;
+    /* 自愈：页面就由本机代理托管时，历史配置里代理地址被清空/丢失也不能退回「纯前端直连」——
+       否则会拿浏览器里残留的网关 Key 去请求官方 api.deepseek.com（401），数据也退回旧快照。 */
+    if (local && saved && Object.prototype.hasOwnProperty.call(saved, 'proxy') && !String(saved.proxy || '').trim()) {
+      d.proxy = local;
+      /* 没有代理地址的「纯前端（快照）」在本地页面上只可能是历史残留（或取数失败时点的降级），
+         一并恢复为自动：实时取数 + 服务端 .env 的模型 */
+      if (saved.mode === 'snapshot') d.mode = 'auto';
+    }
     return d;
   }
   function saveCfg(patch) {
@@ -91,12 +103,47 @@
     return null;
   }
 
+  /* 模型走哪条通道：
+   *  - 页面由本机代理托管且代理是回环地址：优先走代理（服务端 .env 里的 Key / 网关 / 模型一定配套），
+   *    浏览器里残留的直连 Key 不会再把请求带去官方 api.deepseek.com 撞 401；
+   *  - 其余情况：自动模式有 Key 就直连、没 Key 走代理；单通道按已有配置兜底。 */
+  function llmRoute(c) {
+    var px = String(c.proxy || '').replace(/\/+$/, '');
+    if (px && c.mode === 'proxy') return 'proxy';
+    if (px && isLocalHost() && isLoopbackUrl(px)) return 'proxy';
+    if (px && c.mode === 'auto' && !c.key) return 'proxy';
+    if (c.key) return 'direct';
+    return px ? 'proxy' : 'none';
+  }
   function llm(messages, opt) {
     opt = opt || {};
     var c = cfg();
     if (c.stub) return stubLLM(messages, opt);
-    if (c.mode === 'proxy' || (c.mode === 'auto' && c.proxy && !c.key)) return proxyLLM(messages, opt, c);
-    return directLLM(messages, opt, c);
+    var route = llmRoute(c);
+    var px = String(c.proxy || '').replace(/\/+$/, '');
+    function tag(p, via) {
+      return p.catch(function (e) { if (e && !e.via) e.via = via; throw e; });
+    }
+    if (route === 'proxy') {
+      return tag(proxyLLM(messages, opt, c), 'proxy').catch(function (e) {
+        /* 代理没配 Key（或服务端 401）而浏览器里恰好有直连 Key 时，再试一次直连 */
+        if (c.key && px && !mixedWith(px) && e && (e.kind === 'nokey' || e.kind === 'auth')) {
+          return tag(directLLM(messages, opt, c), 'direct').catch(function () { throw e; });
+        }
+        throw e;
+      });
+    }
+    if (route === 'direct') {
+      return tag(directLLM(messages, opt, c), 'direct').catch(function (e) {
+        /* 直连 401 / 连不上（典型：把内网网关 Key 发给了官方）且本机有可用的回环代理：
+           自动改走代理重试，不让一次配置错位把整份报告降级成纯规则引擎 */
+        if (px && !mixedWith(px) && e && (e.kind === 'auth' || e.kind === 'net')) {
+          return tag(proxyLLM(messages, opt, c), 'proxy').catch(function () { throw e; });
+        }
+        throw e;
+      });
+    }
+    return Promise.reject(errOf('nokey', '还没有配置 API Key，也没有可连的本机代理'));
   }
 
   function readStream(res, onDelta) {
@@ -191,8 +238,9 @@
     return fetch(base + '/api/analyze', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      /* 代理模式默认不指定模型，由服务端 .env 的 MODEL 决定（网关可用模型各不相同） */
-      body: JSON.stringify({ model: c.model || '', messages: messages, json: !!opt.json, maxTokens: opt.maxTokens || 4096 }),
+      /* 回环地址上的本机代理一律用服务端 .env 的 MODEL（浏览器里残留的旧模型名可能网关不认）；
+         其它远程代理才允许前端指定模型 */
+      body: JSON.stringify({ model: isLoopbackUrl(base) ? '' : (c.model || ''), messages: messages, json: !!opt.json, maxTokens: opt.maxTokens || 4096 }),
       signal: ac.signal
     }).then(function (r) {
       if (!r.ok) return r.text().then(function (t) {
@@ -506,7 +554,7 @@
           return { E: E, digest: j, failed: null };
         })
         .catch(function (e) {
-          ST.modelErr = { kind: (e && e.kind) || 'unknown', msg: (e && e.message) || String(e), stage: 'digest' };
+          ST.modelErr = { kind: (e && e.kind) || 'unknown', msg: (e && e.message) || String(e), stage: 'digest', via: (e && e.via) || llmRoute(cfg()) };
           ST.degrade = true;
           end('digest', 'fail', shortErr(ST.modelErr));
           return { E: E, digest: null, failed: ST.modelErr };
@@ -542,7 +590,7 @@
         end('analyze', 'done', '6 段结构');
         return j;
       }).catch(function (e) {
-        ST.modelErr = { kind: (e && e.kind) || 'unknown', msg: (e && e.message) || String(e), stage: 'analyze' };
+        ST.modelErr = { kind: (e && e.kind) || 'unknown', msg: (e && e.message) || String(e), stage: 'analyze', via: (e && e.via) || llmRoute(cfg()) };
         ST.degrade = true;
         end('analyze', 'fail', shortErr(ST.modelErr));
         return null;
@@ -594,13 +642,17 @@
     var raw = String(me.msg || '');
     if (me.kind === 'nokey') return '还没有可用的模型：未填 API Key，也没有可连的本机代理，已跳过模型摘要与研判。点「去设置」填写 Key + API 地址，或启动本机代理 node server/index.js。';
     if (me.kind === 'auth') {
-      var official = raw.indexOf('api.deepseek.com') >= 0 || (!String(c.base || '').trim() && raw.indexOf('401') >= 0);
+      var via = me.via || llmRoute(c);
+      if (via === 'proxy') {
+        return '本机代理转发模型时返回 401：' + raw + '。Key / API 地址 / 模型由 server/.env 决定（DEEPSEEK_API_KEY、DEEPSEEK_BASE_URL、DEEPSEEK_MODEL），请确认三者属于同一个网关，改完重启 node server/index.js。';
+      }
+      var official = raw.indexOf('api.deepseek.com') >= 0 || !String(c.base || '').trim();
       if (official) {
         return '模型接口返回 401：Key 无效或已过期，且请求发往的是 DeepSeek 官方接口 api.deepseek.com（设置里「API 地址」留空即官方）。' +
           '常见原因是「Key 与 API 地址不匹配」——比如把内网网关（api.in.zhihu.com）的 Key 发给了官方。换网关时 API 地址、Key、模型名要一起换；' +
-          '内网网关在线上 HTTPS 页面无法直连，请在电脑上运行 node server/index.js 后改用本机代理页面 http://127.0.0.1:8787/#/agent。';
+          '内网网关在线上 HTTPS 页面无法直连，请点「用本机代理页面重试」或在电脑上运行 node server/index.js 后打开 http://127.0.0.1:8787/#/agent。';
       }
-      return '模型接口鉴权失败（401）：' + raw + '。请检查「API 地址」与「API Key」是否属于同一个网关；代理模式下请检查 server/.env 的 DEEPSEEK_API_KEY / DEEPSEEK_BASE_URL。';
+      return '模型接口鉴权失败（401）：' + raw + '。请检查「API 地址」与「API Key」是否属于同一个网关。';
     }
     if (me.kind === 'net') return '连不上模型接口：' + raw + '。请检查网络、API 地址是否公网可达；内网网关请用本机代理页面 http://127.0.0.1:8787/#/agent。';
     if (me.kind === 'proxy' || me.kind === 'mixed') return raw;
@@ -690,7 +742,8 @@
     };
     $('agq').onkeydown = function (e) { if (e.key === 'Enter') $('aggo').click(); };
     /* 报告顶部要显示真实在跑的模型：代理模式下由服务端 .env 决定，问一次健康检查 */
-    if (cfg().proxy && !cfg().model && !ST.hmodel) {
+    var rc0 = cfg();
+    if (rc0.proxy && !ST.hmodel && llmRoute(rc0) === 'proxy' && (isLoopbackUrl(rc0.proxy) || !rc0.model)) {
       fetch(String(cfg().proxy).replace(/\/$/, '') + '/api/health')
         .then(function (r) { return r.json(); })
         .then(function (j) { if (j && j.model) { ST.hmodel = j.model; var el = $('agmodelname'); if (el) el.textContent = j.model; } })
@@ -882,7 +935,7 @@
       ((d.platSel && d.platSel.length) ? '<span class="tag grey">只看 ' + esc(d.platSel.join('、')) + '</span>' : '') + '</div>' +
       '<div class="ag-meta-sub">监测窗口 ' + esc(m.window || '—') + ' ｜ 输出时间长度 ' + esc(winLabel) +
       (E.win ? '（' + E.win.f + ' ~ ' + E.win.t + '）' : '') +
-      ' ｜ 模型 <span id="agmodelname">' + esc(cfg().stub ? '本地桩' : (deg ? '未参与（模型失败）' : (cfg().model || ST.hmodel || '—'))) + '</span> ｜ 生成于 ' + md() + '</div>' +
+      ' ｜ 模型 <span id="agmodelname">' + esc(cfg().stub ? '本地桩' : (deg ? '未参与（模型失败）' : (llmRoute(cfg()) === 'proxy' && isLoopbackUrl(cfg().proxy) ? (ST.hmodel || '—') : (cfg().model || ST.hmodel || '—')))) + '</span> ｜ 生成于 ' + md() + '</div>' +
       '<div class="ag-meta-actions"><button class="btn sm" id="agexp">导出 Markdown</button>' +
       '<button class="btn sm" id="agprint">打印 / PDF</button>' +
       '<button class="btn sm ghost" id="agev">证据表（' + E.facts.length + '）</button></div></div>';
@@ -894,9 +947,9 @@
         '<p>' + esc(degExplain(ST.modelErr)) + '</p>' +
         '<p class="ag-tip2">模型摘要、模型补充风险 / 归因 / 建议本次从略；下方的分析过程、诊断、归因、假设与建议均为确定性演算结果，可直接使用或导出 Markdown。修复模型配置后点「重试模型」即可补全模型章节。</p>' +
         '<div class="ag-err-actions">' +
-        '<button class="btn sm primary" id="agdegretry">重试模型</button>' +
+        (location.protocol === 'https:' ? '<button class="btn sm primary" id="agdeglocal">用本机代理页面重试（推荐）</button>' : '') +
+        '<button class="btn sm' + (location.protocol === 'https:' ? '' : ' primary') + '" id="agdegretry">重试模型</button>' +
         '<button class="btn sm" id="agdegset">去设置</button>' +
-        (location.protocol === 'https:' ? '<button class="btn sm" id="agdeglocal">用本机代理重试</button>' : '') +
         (ST.raw ? '<button class="btn sm" id="agraw">查看模型原文</button>' : '') +
         '</div>' +
         (ST.raw ? '<pre class="ag-raw" id="agrawbox" hidden>' + esc(ST.raw.slice(0, 4000)) + '</pre>' : '') +
@@ -1163,7 +1216,8 @@
     if ($('agdegset')) $('agdegset').onclick = openSettings;
     if ($('agdeglocal')) $('agdeglocal').onclick = function () {
       var q = ST.parsed && ST.parsed.raw ? ST.parsed.raw : '';
-      location.href = 'http://127.0.0.1:8787/#/agent' + (ST.taskId ? '?task=' + ST.taskId : (q ? '?q=' + encodeURIComponent(q) : ''));
+      var base = isLoopbackUrl(cfg().proxy) ? String(cfg().proxy).replace(/\/+$/, '') : 'http://127.0.0.1:8787';
+      location.href = base + '/#/agent' + (ST.taskId ? '?task=' + ST.taskId : (q ? '?q=' + encodeURIComponent(q) : ''));
     };
     if ($('agraw')) $('agraw').onclick = function () { var x = $('agrawbox'); if (x) x.hidden = !x.hidden; };
   }
@@ -1320,7 +1374,7 @@
       '<div class="seg" id="agmode"><button data-m="auto" class="' + (c.mode === 'auto' ? 'on' : '') + '">自动</button>' +
       '<button data-m="proxy" class="' + (c.mode === 'proxy' ? 'on' : '') + '">代理（实时）</button>' +
       '<button data-m="snapshot" class="' + (c.mode === 'snapshot' ? 'on' : '') + '">纯前端（快照）</button></div>' +
-      '<p class="ag-tip">自动：能连上代理就走实时，否则用站内快照。</p>' +
+      '<p class="ag-tip">' + (isLocalHost() ? '当前页面由本机代理托管：自动模式会优先走本机代理（实时取数与模型都使用 server/.env），浏览器里残留的直连 Key / API 地址不会再生效。' : '自动：能连上代理就走实时，否则用站内快照；模型优先直连（填了 Key + API 地址时），没填 Key 或直连 401 时自动改走可用的代理。') + '</p>' +
 
       '<label>代理地址</label>' +
       '<input id="agproxy" class="ag-in" value="' + esc(c.proxy) + '" placeholder="http://127.0.0.1:8787">' +

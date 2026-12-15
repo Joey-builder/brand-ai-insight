@@ -45,7 +45,7 @@
   };
 
   /* ---------------- 引用 / 问答 懒加载 ---------------- */
-  var VER = '151';
+  var VER = '152';
 
   function lazy(getter, file, key) {
     return function () {
